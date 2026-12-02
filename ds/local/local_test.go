@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/datastore"
 	"github.com/altlimit/dsorm/ds"
@@ -502,3 +503,58 @@ func (q testQuery) IsKeysOnly() bool            { return false }
 func (q testQuery) GetAncestor() *datastore.Key { return q.ancestor }
 func (q testQuery) GetCursor() string           { return "" }
 func (q testQuery) GetNamespace() string        { return "" }
+
+// readingEntity's Save reads the store, as a dsorm BeforeSave hook that
+// checks uniqueness does (Base.Save runs BeforeSave).
+type readingEntity struct {
+	s *Store
+	n int64
+}
+
+func (e *readingEntity) Load(pl []datastore.Property) error { return nil }
+func (e *readingEntity) Save() ([]datastore.Property, error) {
+	err := e.s.Get(context.Background(), datastore.NameKey("Other", "x", nil), &datastore.PropertyList{})
+	if err != nil && err != datastore.ErrNoSuchEntity {
+		return nil, err
+	}
+	return []datastore.Property{{Name: "n", Value: e.n}}, nil
+}
+
+func withinDeadline(t *testing.T, what string, f func() error) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- f() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s: deadlocked (Save ran while a write transaction held the connection)", what)
+	}
+}
+
+// Regression: PutMulti opened its write transaction before calling Save(),
+// so a hook reading the store waited forever for the single connection.
+func TestSaveHookCanReadStore(t *testing.T) {
+	// Not newTestStore: after a deadlock, Close would block on the stuck
+	// connection and hang the test instead of failing it.
+	s := NewStore(t.TempDir())
+	ctx := context.Background()
+	withinDeadline(t, "PutMulti", func() error {
+		keys := []*datastore.Key{datastore.IncompleteKey("Item", nil), datastore.NameKey("Item", "a", nil)}
+		_, err := s.PutMulti(ctx, keys, []*readingEntity{{s, 1}, {s, 2}})
+		return err
+	})
+	withinDeadline(t, "RunInTransaction", func() error {
+		_, err := s.RunInTransaction(ctx, func(tx ds.TransactionStore) error {
+			_, err := tx.Put(datastore.NameKey("Item", "b", nil), &readingEntity{s, 3})
+			return err
+		})
+		return err
+	})
+	if rows := countRows(t, s, "Item"); rows != 3 {
+		t.Fatalf("stored %d rows, want 3", rows)
+	}
+	s.Close()
+}

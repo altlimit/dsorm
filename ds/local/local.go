@@ -835,6 +835,41 @@ func reallocateTakenIDs(tx *sql.Tx, col string, keys []*datastore.Key) error {
 	return fmt.Errorf("local: could not allocate an unused ID for kind %q", col)
 }
 
+// toPropertyList converts an entity to its properties. For a
+// PropertyLoadSaver it calls Save(), which runs dsorm's BeforeSave hook, so
+// never call it while holding a write transaction (see PutMulti).
+func toPropertyList(src interface{}) (datastore.PropertyList, error) {
+	var pl datastore.PropertyList
+	switch s := src.(type) {
+	case datastore.PropertyLoadSaver:
+		props, err := s.Save()
+		if err != nil {
+			return nil, err
+		}
+		pl = props
+	case datastore.PropertyList:
+		pl = s
+	case *datastore.PropertyList:
+		pl = *s
+	default:
+		props, err := datastore.SaveStruct(src)
+		if err != nil {
+			return nil, err
+		}
+		pl = props
+	}
+	// Store typed nil pointers as null.
+	for j, p := range pl {
+		if p.Value != nil {
+			val := reflect.ValueOf(p.Value)
+			if val.Kind() == reflect.Ptr && val.IsNil() {
+				pl[j].Value = nil
+			}
+		}
+	}
+	return pl, nil
+}
+
 // setBatchError is a helper to set the same error for all indices in a batch.
 func setBatchError(me datastore.MultiError, indices []int, err error) {
 	for _, idx := range indices {
@@ -1038,6 +1073,20 @@ func (c *Store) PutMulti(ctx context.Context, keys []*datastore.Key, src interfa
 		}
 	}
 
+	// Build every property list before any write transaction opens: Save()
+	// runs model hooks (dsorm's BeforeSave), which may read the store, and
+	// the store has a single connection that an open transaction holds.
+	pls := make([]datastore.PropertyList, len(keys))
+	for i := range keys {
+		pl, err := toPropertyList(v.Index(i).Interface())
+		if err != nil {
+			me[i] = err
+			hasErr = true
+			continue
+		}
+		pls[i] = pl
+	}
+
 	for bk, bKeys := range batches {
 		ns, col := bk.ns, bk.col
 		db, err := c.getDB(ns)
@@ -1082,43 +1131,12 @@ func (c *Store) PutMulti(ctx context.Context, keys []*datastore.Key, src interfa
 
 		for bi, k := range bKeys {
 			i := batchIdxs[bk][bi]
+			if me[i] != nil {
+				continue // Save failed
+			}
 			_, id := keyToColAndID(k)
 			parentKey := getParentKeyStr(k)
-
-			elem := v.Index(i)
-
-			var pl datastore.PropertyList
-			if pls, ok := elem.Interface().(datastore.PropertyLoadSaver); ok {
-				props, err := pls.Save()
-				if err != nil {
-					me[i] = err
-					hasErr = true
-					continue
-				}
-				pl = props
-			} else if plv, ok := elem.Interface().(datastore.PropertyList); ok {
-				pl = plv
-			} else if plvPtr, ok := elem.Interface().(*datastore.PropertyList); ok {
-				pl = *plvPtr
-			} else {
-				props, err := datastore.SaveStruct(elem.Interface())
-				if err != nil {
-					me[i] = err
-					hasErr = true
-					continue
-				}
-				pl = props
-			}
-
-			// Clean nil pointer values
-			for j, p := range pl {
-				if p.Value != nil {
-					val := reflect.ValueOf(p.Value)
-					if val.Kind() == reflect.Ptr && val.IsNil() {
-						pl[j].Value = nil
-					}
-				}
-			}
+			pl := pls[i]
 
 			// Build property rows for kind_props (including synthetic flattened
 			// index rows for embedded entity subfields).
@@ -1790,6 +1808,29 @@ func (c *localTxStore) Commit() (*datastore.Commit, error) {
 		}
 	}
 
+	// Build the puts' property lists, grouped by namespace, before opening
+	// any SQL transaction: Save() runs model hooks (dsorm's BeforeSave) that
+	// may read the store, whose single connection a transaction would hold.
+	type putBatch struct {
+		keys []*datastore.Key
+		pls  []datastore.PropertyList
+	}
+	putBatches := make(map[string]*putBatch)
+	for kStr, src := range c.puts {
+		k := c.putKeys[kStr]
+		pl, err := toPropertyList(src)
+		if err != nil {
+			return nil, err
+		}
+		pb := putBatches[k.Namespace]
+		if pb == nil {
+			pb = &putBatch{}
+			putBatches[k.Namespace] = pb
+		}
+		pb.keys = append(pb.keys, k)
+		pb.pls = append(pb.pls, pl)
+	}
+
 	for ns := range nsSet {
 		db, err := c.Store.getDB(ns)
 		if err != nil {
@@ -1823,28 +1864,9 @@ func (c *localTxStore) Commit() (*datastore.Commit, error) {
 	}
 
 	// Execute puts inside their namespace transactions.
-	if len(c.puts) > 0 {
-		// Group by namespace.
-		type nsBatch struct {
-			keys []*datastore.Key
-			srcs []interface{}
-		}
-		nsBatches := make(map[string]*nsBatch)
-		for kStr, src := range c.puts {
-			k := c.putKeys[kStr]
-			nb := nsBatches[k.Namespace]
-			if nb == nil {
-				nb = &nsBatch{}
-				nsBatches[k.Namespace] = nb
-			}
-			nb.keys = append(nb.keys, k)
-			nb.srcs = append(nb.srcs, src)
-		}
-		for ns, nb := range nsBatches {
-			tx := txMap[ns].tx
-			if err := putMultiTx(c.Store, tx, nb.keys, nb.srcs); err != nil {
-				return nil, err
-			}
+	for ns, pb := range putBatches {
+		if err := putMultiTx(txMap[ns].tx, pb.keys, pb.pls); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1885,34 +1907,14 @@ func (c *localTxStore) Commit() (*datastore.Commit, error) {
 	return &datastore.Commit{}, nil
 }
 
-// putMultiTx executes the put logic for a slice of keys/srcs inside an
+// putMultiTx executes the put logic for a slice of keys/property lists inside an
 // existing SQL transaction. It mirrors PutMulti but without opening a new tx.
-func putMultiTx(s *Store, tx *sql.Tx, keys []*datastore.Key, srcs []interface{}) error {
+func putMultiTx(tx *sql.Tx, keys []*datastore.Key, pls []datastore.PropertyList) error {
 	for i, k := range keys {
 		col, id := keyToColAndID(k)
 		propsTable := col + "_props"
 		parentKey := getParentKeyStr(k)
-
-		src := srcs[i]
-		var pl datastore.PropertyList
-		rv := reflect.ValueOf(src)
-		if pls, ok := src.(datastore.PropertyLoadSaver); ok {
-			props, err := pls.Save()
-			if err != nil {
-				return err
-			}
-			pl = props
-		} else if plv, ok := rv.Interface().(datastore.PropertyList); ok {
-			pl = plv
-		} else if plvPtr, ok := rv.Interface().(*datastore.PropertyList); ok {
-			pl = *plvPtr
-		} else {
-			props, err := datastore.SaveStruct(src)
-			if err != nil {
-				return err
-			}
-			pl = props
-		}
+		pl := pls[i]
 
 		// Kinds are ensured before the transaction starts in Commit().
 
