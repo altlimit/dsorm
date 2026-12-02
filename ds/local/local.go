@@ -327,7 +327,7 @@ func (c *Store) ensureKind(namespace, kind string, db *sql.DB) error {
 // entity's row key, which encodes its whole key path (the table fixes the
 // kind):
 //
-//	root entity:  escRoot(id)                 "alice", "42"
+//	root entity:  escRoot(id)                 "alice", "42", "%N42"
 //	child entity: ancestorPath + "/" + esc(id) "Org:acme/Team:core/alice"
 //
 // parent_key holds the ancestorPath of the parent: each ancestor as
@@ -338,6 +338,14 @@ func (c *Store) ensureKind(namespace, kind string, db *sql.DB) error {
 // every child key does, and ordinary root IDs are stored exactly as before
 // paths were added. Path elements also escape ':' so "Kind:id" splits
 // unambiguously.
+//
+// Numeric IDs are stored in decimal. A name that would read as a number
+// ("42") carries the nameMarker prefix ("%N42"), so it never shares a row
+// with the ID 42; a literal '%' is always escaped, so the marker cannot occur
+// otherwise. Databases from before the marker hold such names unmarked, and
+// those rows read back as IDs, as they always did on queries.
+const nameMarker = "%N"
+
 var (
 	escElem = strings.NewReplacer("%", "%25", "/", "%2F", ":", "%3A")
 	escRoot = strings.NewReplacer("%", "%25", "/", "%2F")
@@ -348,16 +356,29 @@ var (
 // by full key path; migrateRowKeys upgrades older databases.
 const rowKeyVersion = 1
 
-func keyIDStr(k *datastore.Key) string {
-	if k.Name != "" {
-		return k.Name
+// idComponent encodes k's ID or name as the last part of a row key or path
+// element, escaping names with esc.
+func idComponent(k *datastore.Key, esc *strings.Replacer) string {
+	if k.Name == "" {
+		return strconv.FormatInt(k.ID, 10)
 	}
-	return strconv.FormatInt(k.ID, 10)
+	if _, err := strconv.ParseInt(k.Name, 10, 64); err == nil {
+		return nameMarker + k.Name // digits and a sign: nothing to escape
+	}
+	return esc.Replace(k.Name)
+}
+
+// keyFromComponent decodes an idComponent into a key of the given kind.
+func keyFromComponent(kind, s string) *datastore.Key {
+	if name, ok := strings.CutPrefix(s, nameMarker); ok {
+		return datastore.NameKey(kind, name, nil)
+	}
+	return keyFromStrAndKind(kind, unesc.Replace(s))
 }
 
 // ancestorPath encodes k and its ancestors for use in a descendant's row key.
 func ancestorPath(k *datastore.Key) string {
-	elem := escElem.Replace(k.Kind) + ":" + escElem.Replace(keyIDStr(k))
+	elem := escElem.Replace(k.Kind) + ":" + idComponent(k, escElem)
 	if k.Parent == nil {
 		return elem
 	}
@@ -367,9 +388,9 @@ func ancestorPath(k *datastore.Key) string {
 // keyToColAndID returns the kind (table) and row key of k.
 func keyToColAndID(k *datastore.Key) (string, string) {
 	if k.Parent == nil {
-		return k.Kind, escRoot.Replace(keyIDStr(k))
+		return k.Kind, idComponent(k, escRoot)
 	}
-	return k.Kind, ancestorPath(k.Parent) + "/" + escElem.Replace(keyIDStr(k))
+	return k.Kind, ancestorPath(k.Parent) + "/" + idComponent(k, escElem)
 }
 
 func getParentKeyStr(k *datastore.Key) string {
@@ -386,14 +407,14 @@ func keyFromRow(kind, rowKey, parentPath, ns string) *datastore.Key {
 	if i := strings.LastIndexByte(rowKey, '/'); i >= 0 {
 		id = rowKey[i+1:]
 	}
-	k := keyFromStrAndKind(kind, unesc.Replace(id))
+	k := keyFromComponent(kind, id)
 	k.Namespace = ns
 	if parentPath == "" {
 		return k
 	}
 	for _, elem := range strings.Split(parentPath, "/") {
 		pKind, pID, _ := strings.Cut(elem, ":")
-		pk := keyFromStrAndKind(unesc.Replace(pKind), unesc.Replace(pID))
+		pk := keyFromComponent(unesc.Replace(pKind), pID)
 		pk.Namespace = ns
 		pk.Parent = k.Parent
 		k.Parent = pk

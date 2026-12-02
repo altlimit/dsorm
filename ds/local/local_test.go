@@ -385,6 +385,11 @@ func TestKeyEncodingSeparators(t *testing.T) {
 		datastore.NameKey("C", "x", datastore.NameKey("B", "b", datastore.NameKey("A", "a", nil))), // ... vs a real path
 		datastore.NameKey("C", "50%", nil),
 		datastore.NameKey("C", "50%25", nil),
+		datastore.IDKey("C", 42, nil),                                    // ID ...
+		datastore.NameKey("C", "42", nil),                                // ... vs a name that reads as a number
+		datastore.NameKey("C", "%N42", nil),                              // ... vs a name that looks like the marker
+		datastore.NameKey("C", "+7", datastore.NameKey("P", "007", nil)), // numeric-looking names in a path
+		datastore.NameKey("C", "+7", datastore.IDKey("P", 7, nil)),
 	}
 	src := make([]datastore.PropertyList, len(keys))
 	for i := range keys {
