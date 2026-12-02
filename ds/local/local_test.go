@@ -2,11 +2,16 @@ package local
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 
 	"cloud.google.com/go/datastore"
 	"github.com/altlimit/dsorm/ds"
+	"google.golang.org/api/iterator"
 )
 
 func newTestStore(t *testing.T) *Store {
@@ -212,3 +217,283 @@ func TestTransactionTakenIDRetries(t *testing.T) {
 		t.Fatalf("stored %d rows after failed commit, want 2", rows)
 	}
 }
+
+func getN(t *testing.T, s *Store, k *datastore.Key) int64 {
+	t.Helper()
+	var pl datastore.PropertyList
+	if err := s.Get(context.Background(), k, &pl); err != nil {
+		t.Fatalf("Get %v: %v", k, err)
+	}
+	if len(pl) != 1 {
+		t.Fatalf("Get %v: props %v", k, pl)
+	}
+	return pl[0].Value.(int64)
+}
+
+func queryKeys(t *testing.T, s *Store, q ds.Query) []*datastore.Key {
+	t.Helper()
+	it := s.Run(context.Background(), q)
+	var keys []*datastore.Key
+	for {
+		var pl datastore.PropertyList
+		k, err := it.Next(&pl)
+		if err == iterator.Done {
+			return keys
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, k)
+	}
+}
+
+// Regression: rows were keyed by the bare ID, so children with the same ID
+// under different parents (or grandparents) shared one row.
+func TestSameIDUnderDifferentParents(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	g1 := datastore.NameKey("Org", "g1", nil)
+	g2 := datastore.NameKey("Org", "g2", nil)
+	p1 := datastore.NameKey("Team", "p", g1)
+	p2 := datastore.NameKey("Team", "p", g2) // same ID as p1, other grandparent
+	p3 := datastore.IDKey("Team", 7, nil)
+	keys := []*datastore.Key{
+		datastore.NameKey("User", "a", nil),
+		datastore.NameKey("User", "a", p1),
+		datastore.NameKey("User", "a", p2),
+		datastore.NameKey("User", "a", p3),
+	}
+	src := make([]datastore.PropertyList, len(keys))
+	for i := range keys {
+		src[i] = entity(int64(i))
+	}
+	if _, err := s.PutMulti(ctx, keys, src); err != nil {
+		t.Fatal(err)
+	}
+	if rows := countRows(t, s, "User"); rows != len(keys) {
+		t.Fatalf("stored %d rows, want %d", rows, len(keys))
+	}
+	for i, k := range keys {
+		if n := getN(t, s, k); n != int64(i) {
+			t.Fatalf("Get %v = %d, want %d", k, n, i)
+		}
+	}
+
+	// Ancestor queries see only their own subtree, with full key paths.
+	got := queryKeys(t, s, testQuery{kind: "User", ancestor: p2})
+	if len(got) != 1 || !got[0].Equal(keys[2]) {
+		t.Fatalf("ancestor query = %v, want [%v]", got, keys[2])
+	}
+	all := queryKeys(t, s, testQuery{kind: "User"})
+	if len(all) != len(keys) {
+		t.Fatalf("query returned %d keys, want %d", len(all), len(keys))
+	}
+	for _, want := range keys {
+		found := false
+		for _, k := range all {
+			found = found || k.Equal(want)
+		}
+		if !found {
+			t.Fatalf("query keys %v missing %v", all, want)
+		}
+	}
+
+	// Deleting one leaves the others.
+	if err := s.Delete(ctx, keys[1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Get(ctx, keys[1], &datastore.PropertyList{}); err != datastore.ErrNoSuchEntity {
+		t.Fatalf("Get deleted = %v, want ErrNoSuchEntity", err)
+	}
+	if n := getN(t, s, keys[2]); n != 2 {
+		t.Fatalf("sibling under other parent = %d, want 2", n)
+	}
+}
+
+// Ancestor queries match Datastore: all descendants at any depth, plus the
+// ancestor itself when it is of the queried kind.
+func TestAncestorQueryDescendants(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	g1 := datastore.NameKey("Node", "g1", nil)
+	child := datastore.NameKey("Node", "c", g1)
+	grandchild := datastore.NameKey("Node", "gc", child)
+	viaOtherKind := datastore.NameKey("Node", "x", datastore.NameKey("Team", "t", g1))
+	g10 := datastore.NameKey("Node", "g10", nil) // name shares a prefix with g1
+	keys := []*datastore.Key{
+		g1, child, grandchild, viaOtherKind, g10,
+		datastore.NameKey("Node", "c", g10),
+	}
+	src := make([]datastore.PropertyList, len(keys))
+	for i := range keys {
+		src[i] = entity(int64(i))
+	}
+	if _, err := s.PutMulti(ctx, keys, src); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(q testQuery, want ...*datastore.Key) {
+		t.Helper()
+		got := queryKeys(t, s, q)
+		if len(got) != len(want) {
+			t.Fatalf("ancestor %v kind %s = %v, want %v", q.ancestor, q.kind, got, want)
+		}
+		for _, w := range want {
+			found := false
+			for _, k := range got {
+				found = found || k.Equal(w)
+			}
+			if !found {
+				t.Fatalf("ancestor %v kind %s = %v, missing %v", q.ancestor, q.kind, got, w)
+			}
+		}
+	}
+	check(testQuery{kind: "Node", ancestor: g1}, g1, child, grandchild, viaOtherKind)
+	check(testQuery{kind: "Node", ancestor: child}, child, grandchild)
+	check(testQuery{kind: "Node", ancestor: grandchild}, grandchild)
+	check(testQuery{kind: "Node", ancestor: datastore.NameKey("Team", "t", g1)}, viaOtherKind)
+	check(testQuery{kind: "Node", ancestor: datastore.NameKey("Node", "missing", nil)})
+}
+
+func TestTransactionSameIDUnderDifferentParents(t *testing.T) {
+	s := newTestStore(t)
+	k1 := datastore.NameKey("User", "a", datastore.NameKey("Team", "p1", nil))
+	k2 := datastore.NameKey("User", "a", datastore.NameKey("Team", "p2", nil))
+	_, err := s.RunInTransaction(context.Background(), func(tx ds.TransactionStore) error {
+		if _, err := tx.Put(k1, &datastore.PropertyList{{Name: "n", Value: int64(1)}}); err != nil {
+			return err
+		}
+		_, err := tx.Put(k2, &datastore.PropertyList{{Name: "n", Value: int64(2)}})
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if getN(t, s, k1) != 1 || getN(t, s, k2) != 2 {
+		t.Fatal("transaction puts under different parents overwrote each other")
+	}
+}
+
+// Separators inside kinds and names must not make two keys encode the same.
+func TestKeyEncodingSeparators(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	keys := []*datastore.Key{
+		datastore.NameKey("C", "Team:p/c", nil),                                                    // root, looks like a child path
+		datastore.NameKey("C", "c", datastore.NameKey("Team", "p", nil)),                           // the child it looks like
+		datastore.NameKey("C", "x", datastore.NameKey("A", "a/B:b", nil)),                          // separators in a parent name
+		datastore.NameKey("C", "x", datastore.NameKey("B", "b", datastore.NameKey("A", "a", nil))), // ... vs a real path
+		datastore.NameKey("C", "50%", nil),
+		datastore.NameKey("C", "50%25", nil),
+	}
+	src := make([]datastore.PropertyList, len(keys))
+	for i := range keys {
+		src[i] = entity(int64(i))
+	}
+	if _, err := s.PutMulti(ctx, keys, src); err != nil {
+		t.Fatal(err)
+	}
+	for i, k := range keys {
+		if n := getN(t, s, k); n != int64(i) {
+			t.Fatalf("Get %v = %d, want %d", k, n, i)
+		}
+	}
+	all := queryKeys(t, s, testQuery{kind: "C"})
+	if len(all) != len(keys) {
+		t.Fatalf("query returned %d keys, want %d", len(all), len(keys))
+	}
+	for _, want := range keys {
+		found := false
+		for _, k := range all {
+			found = found || k.Equal(want)
+		}
+		if !found {
+			t.Fatalf("query keys %v missing %v", all, want)
+		}
+	}
+}
+
+// A database written before row keys held the full path is upgraded on open.
+func TestMigrateRowKeys(t *testing.T) {
+	dir := t.TempDir()
+	old, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dir, "default.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"Org", "Team", "User"} {
+		if _, err := old.Exec(fmt.Sprintf(`
+			CREATE TABLE %[1]q (key TEXT PRIMARY KEY, parent_key TEXT);
+			CREATE TABLE %[2]q (key TEXT NOT NULL, name TEXT NOT NULL, ord INTEGER NOT NULL DEFAULT 0,
+				value TEXT, no_index INTEGER NOT NULL DEFAULT 0, data_type TEXT NOT NULL DEFAULT 'string',
+				synthetic INTEGER NOT NULL DEFAULT 0);
+			CREATE UNIQUE INDEX %[3]q ON %[2]q(key, name, ord);`, kind, kind+"_props", "uq_"+kind+"_props")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Old format: bare IDs, immediate parent only, unescaped.
+	oldRows := []struct {
+		kind, key, parent string
+		n                 int
+	}{
+		{"Org", "acme", "", 1},
+		{"Team", "core", "Org:acme", 2},
+		{"User", "alice", "Team:core", 3}, // grandparent recovered via Team row
+		{"User", "bob", "Team:ghost", 4},  // parent has no row
+		{"User", "a/b", "", 5},            // root name that needs escaping
+		{"User", "42", "", 6},             // numeric root ID, unchanged
+	}
+	for _, r := range oldRows {
+		if _, err := old.Exec(fmt.Sprintf(`INSERT INTO %q (key, parent_key) VALUES (?, ?)`, r.kind), r.key, r.parent); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := old.Exec(fmt.Sprintf(`INSERT INTO %q (key, name, ord, value, data_type) VALUES (?, 'n', 0, ?, 'int')`, r.kind+"_props"), r.key, strconv.Itoa(r.n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old.Close()
+
+	for open := 0; open < 2; open++ { // the second open must be a no-op
+		s := NewStore(dir)
+		org := datastore.NameKey("Org", "acme", nil)
+		team := datastore.NameKey("Team", "core", org)
+		want := map[*datastore.Key]int64{
+			org:                                      1,
+			team:                                     2,
+			datastore.NameKey("User", "alice", team): 3,
+			datastore.NameKey("User", "bob", datastore.NameKey("Team", "ghost", nil)): 4,
+			datastore.NameKey("User", "a/b", nil):                                     5,
+			datastore.IDKey("User", 42, nil):                                          6,
+		}
+		for k, n := range want {
+			if got := getN(t, s, k); got != n {
+				t.Fatalf("open %d: Get %v = %d, want %d", open, k, got, n)
+			}
+		}
+		got := queryKeys(t, s, testQuery{kind: "User", ancestor: team})
+		if len(got) != 1 || !got[0].Equal(datastore.NameKey("User", "alice", team)) {
+			t.Fatalf("open %d: ancestor query = %v", open, got)
+		}
+		db, _ := s.DB("")
+		var v int
+		if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != rowKeyVersion {
+			t.Fatalf("open %d: user_version = %d, %v", open, v, err)
+		}
+		s.Close()
+	}
+}
+
+// testQuery is a minimal ds.Query (the builder lives in the root package).
+type testQuery struct {
+	kind     string
+	ancestor *datastore.Key
+}
+
+func (q testQuery) Kind() string                { return q.kind }
+func (q testQuery) Filters() []ds.Filter        { return nil }
+func (q testQuery) Orders() []ds.Order          { return nil }
+func (q testQuery) GetLimit() int               { return 0 }
+func (q testQuery) GetOffset() int              { return 0 }
+func (q testQuery) IsKeysOnly() bool            { return false }
+func (q testQuery) GetAncestor() *datastore.Key { return q.ancestor }
+func (q testQuery) GetCursor() string           { return "" }
+func (q testQuery) GetNamespace() string        { return "" }

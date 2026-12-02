@@ -13,6 +13,7 @@ import (
 	"math/bits"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -99,11 +100,165 @@ func (c *Store) getDB(namespace string) (*sql.DB, error) {
 	if _, err := db.Exec("PRAGMA busy_timeout=5000;"); err != nil {
 		return nil, err
 	}
+	if err := migrateRowKeys(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("local: migrating %s to path row keys: %w", dbPath, err)
+	}
 
 	c.dbs[namespace] = db
 	c.kindCache[namespace] = make(map[string]bool)
 
 	return db, nil
+}
+
+// migrateRowKeys upgrades a database written before row keys held the full
+// key path (see keyToColAndID). Those databases keyed every row by its bare
+// ID and kept only the immediate parent, as an unescaped "Kind:id", in
+// parent_key. Root rows keep their key unless it contains '%' or '/'. Child
+// rows get a path key; their grandparents were never stored, so the chain is
+// rebuilt by following each parent's own row, and stops at the first
+// ancestor with no row.
+func migrateRowKeys(db *sql.DB) error {
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version >= rowKeyVersion {
+		return nil
+	}
+
+	// _txlock=immediate: the write lock is held from here, so a second
+	// process opening the same file waits, then sees the new version.
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version >= rowKeyVersion {
+		return nil
+	}
+
+	tables := make(map[string]bool)
+	rows, err := tx.Query(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		tables[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	isKind := func(name string) bool { return tables[name] && tables[name+"_props"] }
+
+	// oldChain resolves an old parent_key into its ancestors, outermost first,
+	// as a new-format ancestorPath. Lookups read the old rows, so all of them
+	// happen before any row is rewritten.
+	chains := make(map[string]string)
+	oldChain := func(parentKey string) (string, error) {
+		if path, ok := chains[parentKey]; ok {
+			return path, nil
+		}
+		var elems []string
+		seen := make(map[string]bool)
+		for cur := parentKey; cur != "" && !seen[cur]; {
+			seen[cur] = true
+			kind, id, ok := strings.Cut(cur, ":")
+			if !ok {
+				break
+			}
+			elems = append(elems, escElem.Replace(kind)+":"+escElem.Replace(id))
+			if !isKind(kind) {
+				break
+			}
+			var next sql.NullString
+			err := tx.QueryRow(fmt.Sprintf(`SELECT parent_key FROM %q WHERE key = ?`, kind), id).Scan(&next)
+			if err == sql.ErrNoRows {
+				break
+			}
+			if err != nil {
+				return "", err
+			}
+			cur = next.String
+		}
+		slices.Reverse(elems)
+		path := strings.Join(elems, "/")
+		chains[parentKey] = path
+		return path, nil
+	}
+
+	type rewrite struct{ kind, oldKey, newKey, newParent string }
+	var rewrites []rewrite
+	for name := range tables {
+		if !isKind(name) {
+			continue
+		}
+		rows, err := tx.Query(fmt.Sprintf(
+			`SELECT key, COALESCE(parent_key, '') FROM %q WHERE COALESCE(parent_key, '') != '' OR instr(key, '/') > 0 OR instr(key, '%%') > 0`, name))
+		if err != nil {
+			return err
+		}
+		type row struct{ key, parent string }
+		var affected []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.key, &r.parent); err != nil {
+				rows.Close()
+				return err
+			}
+			affected = append(affected, r)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, r := range affected {
+			if r.parent == "" {
+				rewrites = append(rewrites, rewrite{name, r.key, escRoot.Replace(r.key), ""})
+				continue
+			}
+			path, err := oldChain(r.parent)
+			if err != nil {
+				return err
+			}
+			rewrites = append(rewrites, rewrite{name, r.key, path + "/" + escElem.Replace(r.key), path})
+		}
+	}
+
+	// Two passes through temporary keys, so no new key can clash with an old
+	// one that has not been moved yet. Plain UPDATE (not OR REPLACE): any
+	// unexpected clash fails the migration instead of dropping a row.
+	tmpKey := func(i int) string { return "\x00migrate:" + strconv.Itoa(i) }
+	for i, r := range rewrites {
+		if _, err := tx.Exec(fmt.Sprintf(`UPDATE %q SET key = ? WHERE key = ?`, r.kind), tmpKey(i), r.oldKey); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(fmt.Sprintf(`UPDATE %q SET key = ? WHERE key = ?`, r.kind+"_props"), tmpKey(i), r.oldKey); err != nil {
+			return err
+		}
+	}
+	for i, r := range rewrites {
+		if _, err := tx.Exec(fmt.Sprintf(`UPDATE %q SET key = ?, parent_key = ? WHERE key = ?`, r.kind), r.newKey, r.newParent, tmpKey(i)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(fmt.Sprintf(`UPDATE %q SET key = ? WHERE key = ?`, r.kind+"_props"), r.newKey, tmpKey(i)); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, rowKeyVersion)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DB returns the *sql.DB for the given namespace, creating it if needed.
@@ -166,21 +321,84 @@ func (c *Store) ensureKind(namespace, kind string, db *sql.DB) error {
 	return nil
 }
 
-func keyToColAndID(k *datastore.Key) (string, string) {
-	col := k.Kind
-	id := k.Name
-	if id == "" {
-		id = strconv.FormatInt(k.ID, 10)
+// Row keys.
+//
+// Each kind has a "<Kind>" table and a "<Kind>_props" table, both keyed by the
+// entity's row key, which encodes its whole key path (the table fixes the
+// kind):
+//
+//	root entity:  escRoot(id)                 "alice", "42"
+//	child entity: ancestorPath + "/" + esc(id) "Org:acme/Team:core/alice"
+//
+// parent_key holds the ancestorPath of the parent: each ancestor as
+// "Kind:id", outermost first, joined by "/". Encoding the full path keeps two
+// children with the same ID under different parents (or grandparents) apart.
+//
+// Root keys escape only '%' and '/', so a root key never contains '/' while
+// every child key does, and ordinary root IDs are stored exactly as before
+// paths were added. Path elements also escape ':' so "Kind:id" splits
+// unambiguously.
+var (
+	escElem = strings.NewReplacer("%", "%25", "/", "%2F", ":", "%3A")
+	escRoot = strings.NewReplacer("%", "%25", "/", "%2F")
+	unesc   = strings.NewReplacer("%2F", "/", "%3A", ":", "%25", "%")
+)
+
+// rowKeyVersion is the PRAGMA user_version of a database whose rows are keyed
+// by full key path; migrateRowKeys upgrades older databases.
+const rowKeyVersion = 1
+
+func keyIDStr(k *datastore.Key) string {
+	if k.Name != "" {
+		return k.Name
 	}
-	return col, id
+	return strconv.FormatInt(k.ID, 10)
+}
+
+// ancestorPath encodes k and its ancestors for use in a descendant's row key.
+func ancestorPath(k *datastore.Key) string {
+	elem := escElem.Replace(k.Kind) + ":" + escElem.Replace(keyIDStr(k))
+	if k.Parent == nil {
+		return elem
+	}
+	return ancestorPath(k.Parent) + "/" + elem
+}
+
+// keyToColAndID returns the kind (table) and row key of k.
+func keyToColAndID(k *datastore.Key) (string, string) {
+	if k.Parent == nil {
+		return k.Kind, escRoot.Replace(keyIDStr(k))
+	}
+	return k.Kind, ancestorPath(k.Parent) + "/" + escElem.Replace(keyIDStr(k))
 }
 
 func getParentKeyStr(k *datastore.Key) string {
 	if k.Parent == nil {
 		return ""
 	}
-	pCol, pID := keyToColAndID(k.Parent)
-	return pCol + ":" + pID
+	return ancestorPath(k.Parent)
+}
+
+// keyFromRow rebuilds the key of a row of the given kind from its row key and
+// parent_key.
+func keyFromRow(kind, rowKey, parentPath, ns string) *datastore.Key {
+	id := rowKey
+	if i := strings.LastIndexByte(rowKey, '/'); i >= 0 {
+		id = rowKey[i+1:]
+	}
+	k := keyFromStrAndKind(kind, unesc.Replace(id))
+	k.Namespace = ns
+	if parentPath == "" {
+		return k
+	}
+	for _, elem := range strings.Split(parentPath, "/") {
+		pKind, pID, _ := strings.Cut(elem, ":")
+		pk := keyFromStrAndKind(unesc.Replace(pKind), unesc.Replace(pID))
+		pk.Namespace = ns
+		pk.Parent = k.Parent
+		k.Parent = pk
+	}
+	return k
 }
 
 func keyFromStrAndKind(kind string, keyStr string) *datastore.Key {
@@ -1197,17 +1415,19 @@ func (c *Store) Run(ctx context.Context, q ds.Query) ds.Iterator {
 	}
 
 	if anc := q.GetAncestor(); anc != nil {
-		parentKeyStr := getParentKeyStr(&datastore.Key{
-			Kind: anc.Kind,
-			ID:   anc.ID,
-			Name: anc.Name,
-		})
-		if parentKeyStr == "" {
-			pCol, pID := keyToColAndID(anc)
-			parentKeyStr = pCol + ":" + pID
+		// Like Datastore: every descendant at any depth, plus the ancestor
+		// itself when it is of the queried kind. Path elements escape '/',
+		// so a descendant's parent_key is the ancestor's path, or that path
+		// followed by "/" ('0' is the byte after '/', bounding the range).
+		path := ancestorPath(anc)
+		cond := "main.parent_key = ? OR (main.parent_key >= ? AND main.parent_key < ?)"
+		args = append(args, path, path+"/", path+"0")
+		if anc.Kind == col {
+			_, self := keyToColAndID(anc)
+			cond += " OR main.key = ?"
+			args = append(args, self)
 		}
-		conditions = append(conditions, "main.parent_key = ?")
-		args = append(args, parentKeyStr)
+		conditions = append(conditions, "("+cond+")")
 	}
 
 	queryStr := fmt.Sprintf("SELECT DISTINCT main.key, main.parent_key FROM %q main", col)
@@ -1307,16 +1527,7 @@ func (c *Store) Run(ctx context.Context, q ds.Query) ds.Iterator {
 		if err := rows.Scan(&keyStr, &parentKeyStr); err != nil {
 			return &localIterator{doneErr: err}
 		}
-		k := keyFromStrAndKind(col, keyStr)
-		k.Namespace = ns
-		if parentKeyStr.Valid && parentKeyStr.String != "" {
-			if parts := strings.SplitN(parentKeyStr.String, ":", 2); len(parts) == 2 {
-				pk := keyFromStrAndKind(parts[0], parts[1])
-				pk.Namespace = ns
-				k.Parent = pk
-			}
-		}
-		resultKeys = append(resultKeys, k)
+		resultKeys = append(resultKeys, keyFromRow(col, keyStr, parentKeyStr.String, ns))
 		keyStrs = append(keyStrs, keyStr)
 	}
 	if err := rows.Err(); err != nil {
