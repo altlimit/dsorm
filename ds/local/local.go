@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/datastore"
@@ -505,14 +506,94 @@ func loadPropsForKeys(db *sql.DB, col string, keyStrs []string) (map[string]data
 
 const epoch = 1735689600000
 
-func generateID() int64 {
+// lastIDPayload is the payload of the most recent generateID call in this
+// process; payloads only ever increase, so IDs never repeat in-process.
+var lastIDPayload atomic.Int64
+
+// generateID allocates an ID for an incomplete key. The payload is the
+// millisecond since epoch followed by 10 bits that start at a random value
+// and count up when several IDs share a millisecond. The bit-reversal that
+// spreads the IDs out maps payloads one-to-one, so distinct payloads give
+// distinct IDs. Another process sharing the database can still pick the
+// same ID; the write paths check for that (see takenIDs).
+//
+// It is a variable so tests can force an ID that is already taken.
+var generateID = nextID
+
+func nextID() int64 {
 	now := time.Now().UnixMilli() - epoch
 	randNum, _ := rand.Int(rand.Reader, big.NewInt(1024))
 	payload := (now << 10) | randNum.Int64()
+	for {
+		last := lastIDPayload.Load()
+		next := payload
+		if next <= last {
+			next = last + 1
+		}
+		if lastIDPayload.CompareAndSwap(last, next) {
+			payload = next
+			break
+		}
+	}
 	reversed := bits.Reverse64(uint64(payload))
 	scrambled := int64(reversed >> (64 - 52))
 	finalID := scrambled | (1 << 52)
 	return finalID
+}
+
+// takenIDs reports which of the given auto-allocated keys of one kind already
+// have a row. Writes upsert, so without this check an allocated ID that
+// another process also picked would silently replace that entity. Call it
+// inside the write transaction (the DB uses _txlock=immediate, so the write
+// lock is held from BEGIN and no row can appear between check and insert).
+func takenIDs(tx *sql.Tx, col string, keys []*datastore.Key) ([]*datastore.Key, error) {
+	const chunk = 500
+	var taken []*datastore.Key
+	for lo := 0; lo < len(keys); lo += chunk {
+		hi := min(lo+chunk, len(keys))
+		byID := make(map[string]*datastore.Key, hi-lo)
+		args := make([]interface{}, 0, hi-lo)
+		for _, k := range keys[lo:hi] {
+			_, id := keyToColAndID(k)
+			byID[id] = k
+			args = append(args, id)
+		}
+		q := fmt.Sprintf(`SELECT key FROM %q WHERE key IN (?%s)`, col, strings.Repeat(",?", len(args)-1))
+		rows, err := tx.Query(q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			taken = append(taken, byID[id])
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return taken, nil
+}
+
+// reallocateTakenIDs gives a fresh ID to every allocated key whose ID already
+// has a row. Only safe where nothing has seen the IDs yet (non-transactional
+// PutMulti hands keys back after the write).
+func reallocateTakenIDs(tx *sql.Tx, col string, keys []*datastore.Key) error {
+	for range 10 {
+		taken, err := takenIDs(tx, col, keys)
+		if err != nil || len(taken) == 0 {
+			return err
+		}
+		for _, k := range taken {
+			k.ID = generateID()
+		}
+		keys = taken
+	}
+	return fmt.Errorf("local: could not allocate an unused ID for kind %q", col)
 }
 
 // setBatchError is a helper to set the same error for all indices in a batch.
@@ -701,9 +782,11 @@ func (c *Store) PutMulti(ctx context.Context, keys []*datastore.Key, src interfa
 	type batchKey struct{ ns, col string }
 	batches := make(map[batchKey][]*datastore.Key)
 	batchIdxs := make(map[batchKey][]int)
+	batchAllocated := make(map[batchKey][]*datastore.Key)
 
 	for i, k := range keys {
-		if k.Name == "" && k.ID == 0 {
+		allocated := k.Name == "" && k.ID == 0
+		if allocated {
 			k.ID = generateID()
 		}
 
@@ -711,6 +794,9 @@ func (c *Store) PutMulti(ctx context.Context, keys []*datastore.Key, src interfa
 		bk := batchKey{k.Namespace, col}
 		batches[bk] = append(batches[bk], k)
 		batchIdxs[bk] = append(batchIdxs[bk], i)
+		if allocated {
+			batchAllocated[bk] = append(batchAllocated[bk], k)
+		}
 	}
 
 	for bk, bKeys := range batches {
@@ -728,6 +814,23 @@ func (c *Store) PutMulti(ctx context.Context, keys []*datastore.Key, src interfa
 		}
 
 		propsTable := col + "_props"
+
+		// All steps (ID check, delete props, upsert main, insert props) must
+		// be atomic. The DB is opened with _txlock=immediate, so the write
+		// lock is held from BEGIN: no other writer can take an allocated ID
+		// between the check and the insert.
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			setBatchError(me, batchIdxs[bk], err)
+			hasErr = true
+			continue
+		}
+		if err := reallocateTakenIDs(tx, col, batchAllocated[bk]); err != nil {
+			tx.Rollback()
+			setBatchError(me, batchIdxs[bk], err)
+			hasErr = true
+			continue
+		}
 
 		var mainArgs []interface{}
 		var mainPlaceholders []string
@@ -790,16 +893,6 @@ func (c *Store) PutMulti(ctx context.Context, keys []*datastore.Key, src interfa
 
 			mainPlaceholders = append(mainPlaceholders, "(?, ?)")
 			mainArgs = append(mainArgs, id, parentKey)
-		}
-
-		// All three steps (delete props, upsert main, insert props) must be
-		// atomic. BEGIN IMMEDIATE acquires the write lock upfront, preventing
-		// concurrent goroutines from racing and getting SQLITE_BUSY.
-		tx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			setBatchError(me, batchIdxs[bk], err)
-			hasErr = true
-			continue
 		}
 
 		batchErr := func() error {
@@ -1250,28 +1343,37 @@ func (c *Store) Run(ctx context.Context, q ds.Query) ds.Iterator {
 	}
 }
 
+// txAttempts matches Cloud Datastore's default: RunInTransaction retries f
+// when Commit reports datastore.ErrConcurrentTransaction.
+const txAttempts = 3
+
 func (c *Store) RunInTransaction(ctx context.Context, f func(tx ds.TransactionStore) error, opts ...datastore.TransactionOption) (*datastore.Commit, error) {
-	txStore := &localTxStore{
-		Store:   c,
-		ctx:     ctx,
-		puts:    make(map[string]interface{}),
-		putKeys: make(map[string]*datastore.Key),
-		dels:    make(map[string]*datastore.Key),
+	for attempt := 1; ; attempt++ {
+		txStore := c.newTxStore(ctx)
+		if err := f(txStore); err != nil {
+			return nil, err
+		}
+		cmt, err := txStore.Commit()
+		if err == datastore.ErrConcurrentTransaction && attempt < txAttempts {
+			continue
+		}
+		return cmt, err
 	}
-	if err := f(txStore); err != nil {
-		return nil, err
-	}
-	return txStore.Commit()
 }
 
 func (c *Store) NewTransaction(ctx context.Context, opts ...datastore.TransactionOption) (ds.TransactionStore, error) {
+	return c.newTxStore(ctx), nil
+}
+
+func (c *Store) newTxStore(ctx context.Context) *localTxStore {
 	return &localTxStore{
-		Store:   c,
-		ctx:     ctx,
-		puts:    make(map[string]interface{}),
-		putKeys: make(map[string]*datastore.Key),
-		dels:    make(map[string]*datastore.Key),
-	}, nil
+		Store:     c,
+		ctx:       ctx,
+		puts:      make(map[string]interface{}),
+		putKeys:   make(map[string]*datastore.Key),
+		dels:      make(map[string]*datastore.Key),
+		allocated: make(map[string]bool),
+	}
 }
 
 type localTxStore struct {
@@ -1281,6 +1383,9 @@ type localTxStore struct {
 	puts    map[string]interface{}
 	putKeys map[string]*datastore.Key
 	dels    map[string]*datastore.Key
+	// allocated holds the puts (by kind:id) whose ID this transaction
+	// generated; Commit checks them against existing rows.
+	allocated map[string]bool
 }
 
 func (c *localTxStore) Get(key *datastore.Key, dst interface{}) error {
@@ -1353,13 +1458,17 @@ func (c *localTxStore) PutMulti(keys []*datastore.Key, src interface{}) ([]*data
 		// collapse onto the same entry and overwrite each other. Mutating the
 		// key in place also lets callers read the ID back immediately, since
 		// datastore.PendingKey cannot be resolved by a non-cloud store.
-		if k.Name == "" && k.ID == 0 {
+		allocated := k.Name == "" && k.ID == 0
+		if allocated {
 			k.ID = generateID()
 		}
 
 		col, id := keyToColAndID(k)
 		kStr := col + ":" + id
 
+		if allocated {
+			c.allocated[kStr] = true
+		}
 		c.puts[kStr] = v.Index(i).Interface()
 		c.putKeys[kStr] = k
 		delete(c.dels, kStr)
@@ -1381,6 +1490,7 @@ func (c *localTxStore) DeleteMulti(keys []*datastore.Key) error {
 		c.dels[kStr] = k
 		delete(c.puts, kStr)
 		delete(c.putKeys, kStr)
+		delete(c.allocated, kStr)
 	}
 	return nil
 }
@@ -1391,6 +1501,7 @@ func (c *localTxStore) Rollback() error {
 	c.puts = nil
 	c.putKeys = nil
 	c.dels = nil
+	c.allocated = nil
 	return nil
 }
 
@@ -1459,6 +1570,26 @@ func (c *localTxStore) Commit() (*datastore.Commit, error) {
 		txMap[ns] = &dbTx{db: db, tx: tx}
 	}
 
+	// An allocated ID that already has a row was also picked by another
+	// process. Its ID is already loaded into the caller's model, so it
+	// cannot be swapped here: fail the commit as contention instead of
+	// overwriting that entity (RunInTransaction retries with fresh IDs).
+	type nsCol struct{ ns, col string }
+	allocByKind := make(map[nsCol][]*datastore.Key)
+	for kStr := range c.allocated {
+		k := c.putKeys[kStr]
+		allocByKind[nsCol{k.Namespace, k.Kind}] = append(allocByKind[nsCol{k.Namespace, k.Kind}], k)
+	}
+	for nc, keys := range allocByKind {
+		taken, err := takenIDs(txMap[nc.ns].tx, nc.col, keys)
+		if err != nil {
+			return nil, err
+		}
+		if len(taken) > 0 {
+			return nil, datastore.ErrConcurrentTransaction
+		}
+	}
+
 	// Execute puts inside their namespace transactions.
 	if len(c.puts) > 0 {
 		// Group by namespace.
@@ -1518,6 +1649,7 @@ func (c *localTxStore) Commit() (*datastore.Commit, error) {
 	c.puts = nil
 	c.putKeys = nil
 	c.dels = nil
+	c.allocated = nil
 	return &datastore.Commit{}, nil
 }
 
