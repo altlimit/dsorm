@@ -125,7 +125,7 @@ func (u *User) OnLoad(ctx context.Context) error {
 - Extra values are stored as given: they don't go through model types, hooks, or `marshal`/`encrypt`. Keep sensitive data in an `encrypt` field.
 - Only *unknown* names are tolerated. A property whose field changed type (e.g. `int64` → `string`) still fails the load with a type-mismatch error, and so does an unknown sub-field inside a nested (non-flattened) struct.
 - A stored property named like a `model:"parent"`/`"id"`/`"ns"` field that the model does not store is ignored on load and not written back.
-- **Marshaled struct fields** (`model:"x,marshal"` / `encrypt` on a struct or pointer to struct): JSON object keys the struct doesn't declare are written back on the next Put too, after the struct's own keys. A key differing only in case from a declared one is the struct's own (encoding/json matches case-insensitively). Setting a pointer field to `nil` clears it, carried keys included. Not carried: keys nested below the top level, the elements of a slice, and types with their own `MarshalJSON`/`UnmarshalJSON`. A map keeps every key anyway. A stored JSON `null` loads as the field's zero value.
+- **Marshaled struct fields** (`model:"x,marshal"` / `encrypt` on a struct or pointer to struct): JSON object keys the struct doesn't declare are written back on the next Put too, after the struct's own keys. A key differing only in case from a declared one is the struct's own (encoding/json matches case-insensitively). Setting a pointer field to `nil` clears it, carried keys included. Not carried on their own: keys nested below the top level and the keys of slice elements (see `dsorm.Unknown` below), and types with their own `MarshalJSON`/`UnmarshalJSON`. A map keeps every key anyway. A stored JSON `null` loads as the field's zero value.
   - Removing a field from the struct does **not** remove its key from stored blobs: the key is now unknown, so it is carried. To retire keys, name them on a blank field of the struct type; each record loses them the next time it is saved. In a codebase where two builds share the data, ship the drop in a later release than the field's removal, once no running build still reads or writes the key: a build that still has the field would see its value vanish.
 
     ```go
@@ -136,6 +136,17 @@ func (u *User) OnLoad(ctx context.Context) error {
     ```
 
     `dsorm:"nocarry"` instead turns carry-over off for the type: a save writes only the keys the struct declares. A malformed `dsorm` tag (an unknown option, or dropping a key the struct declares) makes Get and Put of models using the type return an error.
+  - **List items and nested structs.** Carry-over on its own only reaches a blob's top level. To keep undeclared keys at any depth (list items, nested structs, `map[string]` values), give the struct an exported `dsorm.Unknown` field tagged `json:"-"`:
+
+    ```go
+    type LineItem struct {
+        Ext       dsorm.Unknown `json:"-"` // this item's undeclared keys
+        ProductID int64         `json:"product_id"`
+        Qty       int           `json:"qty"`
+    }
+    ```
+
+    Loading fills each struct's `Unknown` with the keys its type doesn't declare, and saving writes them back into that struct's object. The keys live in the Go value, so they follow an item that is reordered, kept or deleted, and a new item has none; copy the field to carry them into a value built afresh (e.g. from a request body). `Ext.Keys()` and `Ext.Get(key)` read them; `Ext = dsorm.Unknown{}` discards them. Keys the struct declares or drops are never written from an `Unknown`, so a copy from another type can't duplicate a key. `Unknown` is comparable, so `==` on the struct still compiles (values with different unknown keys are unequal). Tag it `datastore:"-"` too if the struct is also saved as a plain datastore field. A struct with an `Unknown` field keeps its top-level keys there instead of on `Base`. Misuse (no `json:"-"`, unexported, two `Unknown` fields, one reached through an embedded pointer, or combined with `nocarry`) makes Get and Put return an error. Types without an `Unknown` field anywhere inside cost nothing extra.
 
 ### 3. CRUD Operations
 

@@ -343,11 +343,12 @@ func loadModel(ctx context.Context, e any, ps []datastore.Property) error {
 			if err := json.Unmarshal(raw, &i); err != nil {
 				return err
 			}
-			known, err := blobKnownKeys(vt)
-			if err != nil {
+			if err := checkBlobType(vt); err != nil { // a malformed dsorm tag or Unknown field
 				return err
 			}
-			if known != nil {
+			// Undeclared top-level keys are kept on Base, unless the struct
+			// holds its own in a dsorm.Unknown field (filled below).
+			if known, _ := blobKnownKeys(vt); known != nil && !hasOwnUnknown(vt) {
 				if carry := unknownBlobMembers(raw, known); carry != nil {
 					if blobCarry == nil {
 						blobCarry = make(map[string][]byte)
@@ -356,6 +357,9 @@ func loadModel(ctx context.Context, e any, ps []datastore.Property) error {
 				}
 			}
 			nv := reflect.ValueOf(i)
+			if nv.IsValid() {
+				loadUnknowns(raw, nv)
+			}
 			if !nv.IsValid() {
 				// A stored JSON null: the field's zero value.
 				vv.Set(reflect.Zero(vv.Type()))
@@ -454,7 +458,7 @@ func snapshotProps(ctx context.Context, e any) ([]datastore.Property, error) {
 	}
 	for _, fi := range info.marshalFieldsList {
 		vv := v.Field(fi.Index)
-		if _, err := blobKnownKeys(vv.Type()); err != nil { // a malformed dsorm tag
+		if err := checkBlobType(vv.Type()); err != nil { // a malformed dsorm tag or Unknown field
 			return nil, err
 		}
 		carry := blobCarry[fi.Name]
@@ -506,6 +510,9 @@ func appendMarshaledProp(ctx context.Context, props []datastore.Property, tag st
 	b, err := json.Marshal(vv.Interface())
 	if err != nil {
 		return nil, err
+	}
+	if hasUnknowns(vv) {
+		b = spliceUnknowns(make([]byte, 0, len(b)+256), b, vv)
 	}
 	b = appendBlobKeys(b, carry)
 	prop := datastore.Property{

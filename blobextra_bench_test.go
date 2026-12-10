@@ -2,6 +2,7 @@ package dsorm
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"cloud.google.com/go/datastore"
@@ -143,4 +144,151 @@ func BenchmarkBlobLoad(b *testing.B) {
 			}
 		})
 	}
+}
+
+// A list blob whose item type holds its own unknown keys: the cost of the walk
+// on load and the check on save, without and with unknown keys.
+
+type benchItem struct {
+	Ext   Unknown `json:"-"`
+	ID    string  `json:"id"`
+	Qty   int     `json:"qty"`
+	Price float64 `json:"price"`
+	Name  string  `json:"name,omitempty"`
+}
+
+type benchItemWide struct {
+	ID       string         `json:"id"`
+	Qty      int            `json:"qty"`
+	Price    float64        `json:"price"`
+	Name     string         `json:"name,omitempty"`
+	GiftNote string         `json:"gift_note,omitempty"`
+	Meta     map[string]int `json:"meta,omitempty"`
+}
+
+type benchList struct {
+	Base
+	ID    int64       `model:"id"`
+	Items []benchItem `model:"items,marshal" datastore:"-"`
+}
+
+type benchListWide struct {
+	Base
+	ID    int64           `model:"id"`
+	Items []benchItemWide `model:"items,marshal" datastore:"-"`
+}
+
+func BenchmarkUnknownList(b *testing.B) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		wide bool
+	}{{"NoUnknownKeys", false}, {"UnknownKeys", true}} {
+		var e any
+		if tc.wide {
+			w := &benchListWide{ID: 1}
+			for i := 0; i < 20; i++ {
+				w.Items = append(w.Items, benchItemWide{ID: fmt.Sprint(i), Qty: i, Price: 9.99, Name: "item",
+					GiftNote: "note", Meta: map[string]int{"x": i}})
+			}
+			e = w
+		} else {
+			n := &benchList{ID: 1}
+			for i := 0; i < 20; i++ {
+				n.Items = append(n.Items, benchItem{ID: fmt.Sprint(i), Qty: i, Price: 9.99, Name: "item"})
+			}
+			e = n
+		}
+		if err := initModel(ctx, e); err != nil {
+			b.Fatal(err)
+		}
+		ps, err := snapshotProps(ctx, e)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run("Load/"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				m := &benchList{}
+				if err := initModel(ctx, m); err != nil {
+					b.Fatal(err)
+				}
+				if err := loadModel(ctx, m, ps); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("LoadSave/"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				m := &benchList{}
+				if err := initModel(ctx, m); err != nil {
+					b.Fatal(err)
+				}
+				if err := loadModel(ctx, m, ps); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := saveModel(ctx, m); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+type benchItemPlain struct {
+	ID    string  `json:"id"`
+	Qty   int     `json:"qty"`
+	Price float64 `json:"price"`
+	Name  string  `json:"name,omitempty"`
+}
+
+type benchListPlain struct {
+	Base
+	ID    int64            `model:"id"`
+	Items []benchItemPlain `model:"items,marshal" datastore:"-"`
+}
+
+// BenchmarkPlainList is BenchmarkUnknownList/*/NoUnknownKeys with an item
+// type that has no Unknown field: the baseline the walk is measured against.
+func BenchmarkPlainList(b *testing.B) {
+	ctx := context.Background()
+	n := &benchListPlain{ID: 1}
+	for i := 0; i < 20; i++ {
+		n.Items = append(n.Items, benchItemPlain{ID: fmt.Sprint(i), Qty: i, Price: 9.99, Name: "item"})
+	}
+	if err := initModel(ctx, n); err != nil {
+		b.Fatal(err)
+	}
+	ps, err := snapshotProps(ctx, n)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("Load", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			m := &benchListPlain{}
+			if err := initModel(ctx, m); err != nil {
+				b.Fatal(err)
+			}
+			if err := loadModel(ctx, m, ps); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("LoadSave", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			m := &benchListPlain{}
+			if err := initModel(ctx, m); err != nil {
+				b.Fatal(err)
+			}
+			if err := loadModel(ctx, m, ps); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := saveModel(ctx, m); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
