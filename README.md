@@ -13,6 +13,7 @@
 - **Key Mapping**: Use struct tags (e.g., `model:"id"`) to map keys to struct fields.
 - **Field Encryption**: Built-in encryption for sensitive string fields via `model:"name,encrypt"` tag.
 - **JSON Marshaling**: Store complex structs/maps as compact JSON strings via `model:"name,marshal"` tag.
+- **Schema Evolution**: Entities with properties the model lacks still load; those properties are kept and written back, and can be read, dropped or set.
 - **SQLite Backend**: High-performance SQLite-backed store — build local/embedded apps or develop offline using the same datastore API.
 - **QueryBuilder**: Fluent query API with filters, ordering, pagination, ancestor, and namespace support.
 - **API Parity**: Wraps standard `datastore` methods (`Put`, `Get`, `RunInTransaction`) for easy migration.
@@ -91,6 +92,39 @@ type User struct {
 | `datastore:",noindex"` | Store without indexing | `Bio string \`datastore:",noindex"\`` |
 
 > **Note:** Fields tagged with `model:"id"`, `model:"ns"`, and `model:"parent"` are automatically excluded from datastore storage — no need for `datastore:"-"`. Use `,store` (e.g., `model:"id,store"`) to opt-in. For `model:"...,marshal"` and `model:"...,encrypt"`, auto-exclusion works for simple types (`string`, `int64`), but fields with types unsupported by `datastore.SaveStruct` (e.g., `map`, custom structs) still require `datastore:"-"`.
+
+#### Schema Evolution: Extra Properties
+
+A stored entity can have properties the model has no field for: a field was removed or renamed, or another service or app version wrote it. dsorm still loads the entity. It keeps those properties on the model and **writes them back unchanged on the next Put**, so saving with an older or newer version of the model doesn't delete data it doesn't know about.
+
+```go
+p, ok := user.ExtraProperty("old_email")  // datastore.Property, found?
+all := user.ExtraProperties()             // copy of every extra property
+user.DropExtraProperties("old_email")     // deleted from the entity on the next Put
+user.DropAllExtraProperties()
+
+// Expando-style: store a property without a model field. It can be queried
+// by name with FilterField unless NoIndex is set.
+err := user.SetExtraProperty(datastore.Property{Name: "beta", Value: true})
+```
+
+Migrate a renamed field in `OnLoad`:
+
+```go
+func (u *User) OnLoad(ctx context.Context) error {
+    if p, ok := u.ExtraProperty("old_email"); ok && u.Email == "" {
+        u.Email, _ = p.Value.(string)
+        u.DropExtraProperties("old_email") // removed on the next Put
+    }
+    return nil
+}
+```
+
+- A multi-valued property is a single entry whose `Value` is `[]interface{}`. `NoIndex` is kept as stored.
+- `SetExtraProperty` refuses names the model maps: fields, and `model:"id"`, `"parent"`, `"ns"`, `marshal` and `encrypt` names. For a model that hasn't been through a client call yet, this check runs at Put instead. Values must be `nil`, `int64`, `bool`, `string`, `float64`, `[]byte`, `time.Time`, `datastore.GeoPoint`, `*datastore.Key`, `*datastore.Entity`, or `[]interface{}` of those.
+- Extra values are stored as given: they don't go through model types, hooks, or `marshal`/`encrypt`. Keep sensitive data in an `encrypt` field.
+- Only *unknown* names are tolerated. A property whose field changed type (e.g. `int64` → `string`) still fails the load with a type-mismatch error, and so does an unknown sub-field inside a nested (non-flattened) struct.
+- A stored property named like a `model:"parent"`/`"id"`/`"ns"` field that the model does not store is ignored on load and not written back.
 
 ### 3. CRUD Operations
 

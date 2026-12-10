@@ -42,6 +42,8 @@ type (
 		initModel(context.Context, any) error
 		setInitProps([]datastore.Property)
 		getInitProps() []datastore.Property
+		setExtraProps([]datastore.Property)
+		getExtraProps() []datastore.Property
 	}
 
 	// OnLoad is an optional interface that a model can implement to run
@@ -96,10 +98,15 @@ type (
 	//	model:"modified"            — auto-set to UTC now on every save
 	//	model:"<name>,marshal"      — JSON-marshal the field into a single datastore property
 	//	model:"<name>,encrypt"      — JSON-marshal and AES-encrypt the field
+	//
+	// Stored properties the model has no field for do not fail the load: they
+	// are kept as extra properties and written back on the next Put. See
+	// [Base.ExtraProperties].
 	Base struct {
 		key *datastore.Key `datastore:"-" json:"-"`
 
 		initProps []datastore.Property `datastore:"-"`
+		extra     []datastore.Property `datastore:"-"`
 		entity    any                  `datastore:"-"`
 		ctx       context.Context      `datastore:"-"`
 	}
@@ -301,7 +308,7 @@ func loadModel(ctx context.Context, e any, ps []datastore.Property) error {
 
 	info := getTypeInfo(t)
 	fields := info.marshalFields
-	var props []datastore.Property
+	var props, extra []datastore.Property
 
 	for _, p := range ps {
 		if field, ok := fields[p.Name]; ok {
@@ -349,9 +356,20 @@ func loadModel(ctx context.Context, e any, ps []datastore.Property) error {
 				nv = nv.Elem()
 			}
 			vv.Set(nv)
-		} else {
+			continue
+		}
+		switch info.classify(t, p) {
+		case propExtra:
+			extra = append(extra, p)
+		case propOwned:
+			// Claimed by a model tag but not stored as a field (e.g. a
+			// datastore:"-" parent): the model says not to store it.
+		default:
 			props = append(props, p)
 		}
+	}
+	if m, ok := e.(modeler); ok {
+		m.setExtraProps(extra)
 	}
 
 	return datastore.LoadStruct(e, props)
@@ -427,6 +445,19 @@ func snapshotProps(ctx context.Context, e any) ([]datastore.Property, error) {
 		props, err = appendMarshaledProp(ctx, props, fi.Name, vv, fi.Encrypt)
 		if err != nil {
 			return nil, err
+		}
+	}
+
+	// Write back the properties the model has no field for. A name the model
+	// maps only gets here through SetExtraProperty on a model that had not
+	// been through a client call yet; refuse it rather than store the
+	// property twice.
+	if m, ok := e.(modeler); ok {
+		for _, p := range m.getExtraProps() {
+			if err := checkExtraName(t, p); err != nil {
+				return nil, fmt.Errorf("dsorm: extra property: %w", err)
+			}
+			props = append(props, p)
 		}
 	}
 	return props, nil
@@ -1757,6 +1788,9 @@ type typeInfo struct {
 	// excludeProps lists property names that should be auto-excluded from
 	// datastore.SaveStruct output (model built-in fields + marshal/encrypt fields).
 	excludeProps map[string]bool
+
+	// propClasses caches classify results: property name → propClass.
+	propClasses sync.Map
 }
 
 type fieldInfo struct {
