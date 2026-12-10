@@ -3,6 +3,7 @@ package dsorm
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -23,14 +24,17 @@ func TestBlobKnownKeysInvalidTagName(t *testing.T) {
 	if err := json.Unmarshal(b, &written); err != nil {
 		t.Fatal(err)
 	}
-	known := blobKnownKeys(reflect.TypeOf(conf{}))
+	known, err := blobKnownKeys(reflect.TypeOf(conf{}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for k := range written {
-		if !known.has([]byte(k)) {
-			t.Errorf("encoding/json writes key %q, but blobKnownKeys = %v", k, known.names)
+		if !known.declared.has([]byte(k)) {
+			t.Errorf("encoding/json writes key %q, but blobKnownKeys = %v", k, known.declared.names)
 		}
 	}
-	if known.has([]byte("a'b")) {
-		t.Errorf("blobKnownKeys has the invalid tag name a'b: %v", known.names)
+	if known.declared.has([]byte("a'b")) {
+		t.Errorf("blobKnownKeys has the invalid tag name a'b: %v", known.declared.names)
 	}
 }
 
@@ -44,7 +48,7 @@ func refUnknownMembers(raw []byte, known *blobKeys) map[string]string {
 	}
 	out := map[string]string{}
 	for k, v := range obj {
-		if !known.has([]byte(k)) {
+		if known.carries([]byte(k)) {
 			out[k] = string(v)
 		}
 	}
@@ -65,14 +69,15 @@ func carryAsMap(t testing.TB, carry []byte) map[string]string {
 }
 
 type scanConf struct {
-	Name    string `json:"name"`
-	Enabled bool   `json:"enabled"`
+	_       struct{} `dsorm:"drop=retired, Old_Key"`
+	Name    string   `json:"name"`
+	Enabled bool     `json:"enabled"`
 	NoTag   int
 }
 
 func checkUnknownMembers(t testing.TB, raw []byte) {
 	t.Helper()
-	known := blobKnownKeys(reflect.TypeOf(scanConf{}))
+	known, _ := blobKnownKeys(reflect.TypeOf(scanConf{}))
 	got := unknownBlobMembers(raw, known)
 	want := refUnknownMembers(raw, known)
 	if len(want) == 0 {
@@ -98,6 +103,7 @@ var unknownMembersCases = []string{
 	`{"a\\b":[],"c\"d":{},"e":-1.5e+10,"f":null,"g":true,"h":false}`,
 	`{"emoji":"😀","ünï":"ü"}`,
 	`{"name":"a","name":"dup"}`,
+	`{"retired":1,"OLD_KEY":2,"old_key":3,"new":4}`,
 }
 
 func TestUnknownBlobMembers(t *testing.T) {
@@ -120,9 +126,51 @@ func FuzzUnknownBlobMembers(f *testing.F) {
 
 // A blob whose keys are all declared is scanned without allocating.
 func TestUnknownBlobMembersNoAlloc(t *testing.T) {
-	known := blobKnownKeys(reflect.TypeOf(scanConf{}))
+	known, _ := blobKnownKeys(reflect.TypeOf(scanConf{}))
 	raw := []byte(`{"name":"a b {c}","enabled":true,"NoTag":[1,2,{"x":"y"}]}`)
 	if n := testing.AllocsPerRun(100, func() { unknownBlobMembers(raw, known) }); n != 0 {
 		t.Errorf("unknownBlobMembers allocated %v times for a blob with only declared keys", n)
+	}
+}
+
+func TestBlobTagErrors(t *testing.T) {
+	type unknownOpt struct {
+		_ struct{} `dsorm:"dorp=x"`
+		A string   `json:"a"`
+	}
+	type emptyKey struct {
+		_ struct{} `dsorm:"drop=x,,y"`
+		A string   `json:"a"`
+	}
+	type dropsDeclared struct {
+		_ struct{} `dsorm:"drop=old,A"`
+		A string   `json:"a"`
+	}
+	type both struct {
+		_ struct{} `dsorm:"nocarry"`
+		_ struct{} `dsorm:"drop=old"`
+		A string   `json:"a"`
+	}
+	for _, tc := range []struct {
+		typ  reflect.Type
+		want string
+	}{
+		{reflect.TypeOf(unknownOpt{}), `unknown option "dorp=x"`},
+		{reflect.TypeOf(emptyKey{}), "empty key"},
+		{reflect.TypeOf(dropsDeclared{}), `drops "A", a key the struct declares`},
+		{reflect.TypeOf(both{}), "both nocarry and drop"},
+	} {
+		_, err := blobKnownKeys(tc.typ)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want it to contain %q", tc.typ, err, tc.want)
+		}
+	}
+
+	type nocarry struct {
+		_ struct{} `dsorm:"nocarry"`
+		A string   `json:"a"`
+	}
+	if k, err := blobKnownKeys(reflect.TypeOf(&nocarry{})); k != nil || err != nil {
+		t.Errorf("nocarry: keys = %v, err = %v; want nil, nil (nothing carried)", k, err)
 	}
 }

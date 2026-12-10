@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -23,6 +24,9 @@ import (
 // The cost is a scan of the blob's top-level keys after json.Unmarshal, which
 // allocates nothing when every key is declared; a save then only appends bytes.
 //
+// A struct type can name retired keys to remove instead (dsorm:"drop=..."), or
+// opt out (dsorm:"nocarry"); see blobKnownKeys.
+//
 // Only a struct (or pointer to struct) with the default JSON encoding takes
 // part. A map keeps every key already; the elements of a slice can't be matched
 // up by position; a type with its own MarshalJSON/UnmarshalJSON decides its own
@@ -32,25 +36,35 @@ var (
 	jsonMarshalerType   = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
 	jsonUnmarshalerType = reflect.TypeOf((*json.Unmarshaler)(nil)).Elem()
 
-	// blobKeysCache: reflect.Type → *blobKeys, nil when the type doesn't take
-	// part.
+	// blobKeysCache: reflect.Type → blobKeysEntry.
 	blobKeysCache sync.Map
 )
 
-// blobKeys are the JSON object keys a struct type declares.
-type blobKeys struct {
-	exact map[string]bool // the keys as encoding/json writes them
-	names []string        // the same keys, for the case-insensitive fallback
+// keySet is a set of JSON object keys, matched as encoding/json matches a key
+// to a field: exactly, or else case-insensitively.
+type keySet struct {
+	exact map[string]bool
+	names []string
 }
 
-// has reports whether encoding/json decodes the object key k (unquoted) into
-// one of the struct's fields: an exact match, or else a case-insensitive one,
-// which is how encoding/json matches keys. The exact lookup does not allocate.
-func (bk *blobKeys) has(k []byte) bool {
-	if bk.exact[string(k)] {
+func (s *keySet) add(name string) {
+	if s.exact == nil {
+		s.exact = map[string]bool{}
+	}
+	if !s.exact[name] {
+		s.exact[name] = true
+		s.names = append(s.names, name)
+	}
+}
+
+// has reports whether the object key k (unquoted) matches a key in s. The
+// exact lookup does not allocate; the case-insensitive fallback only runs for
+// a key that is not an exact match.
+func (s *keySet) has(k []byte) bool {
+	if s.exact[string(k)] {
 		return true
 	}
-	for _, n := range bk.names {
+	for _, n := range s.names {
 		if bytes.EqualFold([]byte(n), k) {
 			return true
 		}
@@ -58,22 +72,63 @@ func (bk *blobKeys) has(k []byte) bool {
 	return false
 }
 
-// blobKnownKeys returns the JSON object keys struct type t (or *t) declares,
-// or nil when t's blobs don't take part (see above).
-func blobKnownKeys(t reflect.Type) *blobKeys {
+// blobKeys says what happens to the top-level keys of a struct type's blobs.
+type blobKeys struct {
+	declared keySet // the struct's own keys, written from its fields
+	drop     keySet // retired keys a dsorm:"drop=..." tag names: never carried
+}
+
+// carries reports whether a stored key k is carried over on save: one the
+// struct neither declares nor drops.
+func (bk *blobKeys) carries(k []byte) bool {
+	return !bk.declared.has(k) && !bk.drop.has(k)
+}
+
+type blobKeysEntry struct {
+	keys *blobKeys
+	err  error
+}
+
+// blobKnownKeys returns what happens to the top-level keys of blobs of struct
+// type t (or *t), or nil when nothing is carried over: t is not a struct, has
+// its own JSON encoding, or opts out with dsorm:"nocarry". The error reports a
+// malformed dsorm tag on t.
+//
+// A struct type configures its blobs with a dsorm tag on a blank field:
+//
+//	_ struct{} `dsorm:"drop=legacy_mode,old_flag"` // retired keys, removed on save
+//	_ struct{} `dsorm:"nocarry"`                   // carry no undeclared key
+func blobKnownKeys(t reflect.Type) (*blobKeys, error) {
 	if t.Kind() == reflect.Ptr {
 		t = t.Elem()
 	}
 	if v, ok := blobKeysCache.Load(t); ok {
-		return v.(*blobKeys)
+		e := v.(blobKeysEntry)
+		return e.keys, e.err
 	}
-	var keys *blobKeys
+	var e blobKeysEntry
 	if t.Kind() == reflect.Struct && !hasCustomJSON(t) {
-		keys = &blobKeys{exact: map[string]bool{}}
-		collectJSONKeys(t, keys, map[reflect.Type]bool{})
+		e.keys = &blobKeys{}
+		var opts blobTagOpts
+		collectJSONKeys(t, e.keys, &opts, map[reflect.Type]bool{})
+		switch {
+		case opts.err != nil:
+			e = blobKeysEntry{err: fmt.Errorf("dsorm: %s: %w", t, opts.err)}
+		case opts.nocarry && len(e.keys.drop.names) > 0:
+			e = blobKeysEntry{err: fmt.Errorf("dsorm: %s: dsorm tags set both nocarry and drop; nocarry already drops every key the struct doesn't declare", t)}
+		case opts.nocarry:
+			e.keys = nil
+		default:
+			for _, n := range e.keys.drop.names {
+				if e.keys.declared.has([]byte(n)) {
+					e = blobKeysEntry{err: fmt.Errorf("dsorm: %s: dsorm tag drops %q, a key the struct declares", t, n)}
+					break
+				}
+			}
+		}
 	}
-	blobKeysCache.Store(t, keys)
-	return keys
+	blobKeysCache.Store(t, e)
+	return e.keys, e.err
 }
 
 func hasCustomJSON(t reflect.Type) bool {
@@ -82,18 +137,57 @@ func hasCustomJSON(t reflect.Type) bool {
 		t.Implements(jsonUnmarshalerType) || pt.Implements(jsonUnmarshalerType)
 }
 
+// blobTagOpts collects the dsorm tags of a struct's blank fields.
+type blobTagOpts struct {
+	nocarry bool
+	err     error
+}
+
+// parse reads a blank field's dsorm tag: "nocarry", or "drop=" followed
+// by the comma-separated keys to drop.
+func (o *blobTagOpts) parse(tag string, keys *blobKeys) {
+	dropping := false
+	for _, item := range strings.Split(tag, ",") {
+		item = strings.TrimSpace(item)
+		switch {
+		case item == "nocarry":
+			o.nocarry = true
+			dropping = false
+		case strings.HasPrefix(item, "drop="):
+			dropping = true
+			item = strings.TrimPrefix(item, "drop=")
+			fallthrough
+		case dropping && !strings.Contains(item, "="):
+			if item == "" {
+				o.err = fmt.Errorf("dsorm tag %q: empty key in drop list", tag)
+				return
+			}
+			keys.drop.add(item)
+		default:
+			o.err = fmt.Errorf("dsorm tag %q: unknown option %q (want nocarry or drop=key,...)", tag, item)
+			return
+		}
+	}
+}
+
 // collectJSONKeys adds the object keys encoding/json uses for struct type t,
-// following embedded structs whose fields it promotes. Where encoding/json
-// would hide a name (two fields with one name at the same depth), the name is
-// still added: a name added in excess only means a key is not carried over,
-// never that it is written twice.
-func collectJSONKeys(t reflect.Type, keys *blobKeys, seen map[reflect.Type]bool) {
+// following embedded structs whose fields it promotes, and reads the dsorm tags
+// of blank fields. Where encoding/json would hide a name (two fields with one
+// name at the same depth), the name is still added: a name added in excess
+// only means a key is not carried over, never that it is written twice.
+func collectJSONKeys(t reflect.Type, keys *blobKeys, opts *blobTagOpts, seen map[reflect.Type]bool) {
 	if seen[t] {
 		return
 	}
 	seen[t] = true
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
+		if f.Name == "_" {
+			if tag, ok := f.Tag.Lookup("dsorm"); ok && opts.err == nil {
+				opts.parse(tag, keys)
+			}
+			continue
+		}
 		tag := f.Tag.Get("json")
 		if tag == "-" {
 			continue
@@ -110,7 +204,7 @@ func collectJSONKeys(t reflect.Type, keys *blobKeys, seen map[reflect.Type]bool)
 				ft = ft.Elem()
 			}
 			if ft.Kind() == reflect.Struct {
-				collectJSONKeys(ft, keys, seen)
+				collectJSONKeys(ft, keys, opts, seen)
 				continue
 			}
 		}
@@ -120,15 +214,12 @@ func collectJSONKeys(t reflect.Type, keys *blobKeys, seen map[reflect.Type]bool)
 		if name == "" {
 			name = f.Name
 		}
-		if !keys.exact[name] {
-			keys.exact[name] = true
-			keys.names = append(keys.names, name)
-		}
+		keys.declared.add(name)
 	}
 }
 
 // unknownBlobMembers returns the members of the stored JSON object raw whose
-// keys known doesn't declare, as `"k":v` pairs in stored order joined with
+// keys known carries (neither declared nor dropped), as `"k":v` pairs in stored order joined with
 // commas (ready for appendBlobKeys), or nil when there are none or raw is not
 // an object. raw must be valid JSON: call it after json.Unmarshal accepted raw.
 //
@@ -155,7 +246,7 @@ func unknownBlobMembers(raw []byte, known *blobKeys) []byte {
 		i = skipJSONSpace(raw, keyEnd)
 		i = skipJSONSpace(raw, i+1) // past ':'
 		end := skipJSONValue(raw, i)
-		if !known.has(unquoteJSONKey(key)) {
+		if known.carries(unquoteJSONKey(key)) {
 			if carry != nil {
 				carry = append(carry, ',')
 			}

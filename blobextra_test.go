@@ -3,6 +3,8 @@ package dsorm_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -352,6 +354,119 @@ func TestBlobUnknownKeys_NonObjectStored(t *testing.T) {
 		}
 		if got := obj(t, rawBlobs(t, ctx, db, id), "conf"); got["a"] != "set" {
 			t.Errorf("conf = %v", got)
+		}
+	})
+}
+
+// BlobTagModel's blob types configure carry-over with dsorm tags.
+type BlobTagModel struct {
+	dsorm.Base
+	ID     int64           `model:"id"`
+	Conf   *blobDropConf   `model:"conf,marshal" datastore:"-"`
+	Strict *blobStrictConf `model:"strict,marshal" datastore:"-"`
+}
+
+type blobDropConf struct {
+	_ struct{} `dsorm:"drop=legacy_mode,old_flag"` // retired: removed on save
+	A string   `json:"a"`
+}
+
+type blobStrictConf struct {
+	_ struct{} `dsorm:"nocarry"`
+	A string   `json:"a"`
+}
+
+type blobBadTagConf struct {
+	_ struct{} `dsorm:"drop=a"` // drops a key it declares
+	A string   `json:"a"`
+}
+
+// TestBlobTags: drop=... removes retired keys on save while other unknown keys
+// are still carried; nocarry keeps only declared keys; a malformed tag fails
+// Put and Get rather than being ignored.
+func TestBlobTags(t *testing.T) {
+	runAllStores(t, func(t *testing.T, db *dsorm.Client) {
+		ctx := context.Background()
+		id := time.Now().UnixNano()
+		func() {
+			type wide struct {
+				A          string `json:"a"`
+				LegacyMode string `json:"legacy_mode"`
+				OldFlag    bool   `json:"Old_Flag"` // case differs from the drop tag
+				New        string `json:"new"`
+			}
+			type BlobTagModel struct {
+				dsorm.Base
+				ID     int64 `model:"id"`
+				Conf   *wide `model:"conf,marshal" datastore:"-"`
+				Strict *wide `model:"strict,marshal" datastore:"-"`
+			}
+			w := &wide{A: "a", LegacyMode: "x", OldFlag: true, New: "n"}
+			if err := db.Put(ctx, &BlobTagModel{ID: id, Conf: w, Strict: w}); err != nil {
+				t.Fatalf("put wide: %v", err)
+			}
+		}()
+
+		m := &BlobTagModel{ID: id}
+		if err := db.Get(ctx, m); err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		m.Conf.A, m.Strict.A = "a2", "a2"
+		if err := db.Put(ctx, m); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+
+		type raw struct {
+			dsorm.Base
+			ID     int64  `model:"id"`
+			Conf   string `datastore:"conf,noindex"`
+			Strict string `datastore:"strict,noindex"`
+		}
+		var r struct {
+			Conf, Strict map[string]any
+		}
+		func() {
+			type BlobTagModel raw
+			s := &BlobTagModel{ID: id}
+			if err := db.Get(ctx, s); err != nil {
+				t.Fatalf("raw get: %v", err)
+			}
+			if err := json.Unmarshal([]byte(s.Conf), &r.Conf); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(s.Strict), &r.Strict); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		if want := map[string]any{"a": "a2", "new": "n"}; fmt.Sprint(r.Conf) != fmt.Sprint(want) {
+			t.Errorf("conf = %v, want %v (retired keys dropped, new key carried)", r.Conf, want)
+		}
+		if want := map[string]any{"a": "a2"}; fmt.Sprint(r.Strict) != fmt.Sprint(want) {
+			t.Errorf("strict = %v, want %v (nocarry)", r.Strict, want)
+		}
+
+		type BlobBadTagModel struct {
+			dsorm.Base
+			ID   int64           `model:"id"`
+			Conf *blobBadTagConf `model:"conf,marshal" datastore:"-"`
+		}
+		err := db.Put(ctx, &BlobBadTagModel{ID: id, Conf: &blobBadTagConf{A: "a"}})
+		if err == nil || !strings.Contains(err.Error(), "a key the struct declares") {
+			t.Errorf("Put with a malformed dsorm tag: err = %v", err)
+		}
+		func() {
+			type BlobBadTagModel struct {
+				dsorm.Base
+				ID   int64  `model:"id"`
+				Conf string `datastore:"conf,noindex"`
+			}
+			if err := db.Put(ctx, &BlobBadTagModel{ID: id, Conf: `{"a":"x"}`}); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		err = db.Get(ctx, &BlobBadTagModel{ID: id})
+		if err == nil || !strings.Contains(err.Error(), "a key the struct declares") {
+			t.Errorf("Get with a malformed dsorm tag: err = %v", err)
 		}
 	})
 }

@@ -126,6 +126,16 @@ func (u *User) OnLoad(ctx context.Context) error {
 - Only *unknown* names are tolerated. A property whose field changed type (e.g. `int64` → `string`) still fails the load with a type-mismatch error, and so does an unknown sub-field inside a nested (non-flattened) struct.
 - A stored property named like a `model:"parent"`/`"id"`/`"ns"` field that the model does not store is ignored on load and not written back.
 - **Marshaled struct fields** (`model:"x,marshal"` / `encrypt` on a struct or pointer to struct): JSON object keys the struct doesn't declare are written back on the next Put too, after the struct's own keys. A key differing only in case from a declared one is the struct's own (encoding/json matches case-insensitively). Setting a pointer field to `nil` clears it, carried keys included. Not carried: keys nested below the top level, the elements of a slice, and types with their own `MarshalJSON`/`UnmarshalJSON`. A map keeps every key anyway. A stored JSON `null` loads as the field's zero value.
+  - Removing a field from the struct does **not** remove its key from stored blobs: the key is now unknown, so it is carried. To retire keys, name them on a blank field of the struct type; each record loses them the next time it is saved. In a codebase where two builds share the data, ship the drop in a later release than the field's removal, once no running build still reads or writes the key: a build that still has the field would see its value vanish.
+
+    ```go
+    type ShippingConfig struct {
+        _ struct{} `dsorm:"drop=legacy_mode,old_flag"` // retired keys, removed on save
+        AutoShipWired bool `json:"auto_ship_wired"`
+    }
+    ```
+
+    `dsorm:"nocarry"` instead turns carry-over off for the type: a save writes only the keys the struct declares. A malformed `dsorm` tag (an unknown option, or dropping a key the struct declares) makes Get and Put of models using the type return an error.
 
 ### 3. CRUD Operations
 

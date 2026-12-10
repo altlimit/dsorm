@@ -343,7 +343,11 @@ func loadModel(ctx context.Context, e any, ps []datastore.Property) error {
 			if err := json.Unmarshal(raw, &i); err != nil {
 				return err
 			}
-			if known := blobKnownKeys(vt); known != nil {
+			known, err := blobKnownKeys(vt)
+			if err != nil {
+				return err
+			}
+			if known != nil {
 				if carry := unknownBlobMembers(raw, known); carry != nil {
 					if blobCarry == nil {
 						blobCarry = make(map[string][]byte)
@@ -450,6 +454,9 @@ func snapshotProps(ctx context.Context, e any) ([]datastore.Property, error) {
 	}
 	for _, fi := range info.marshalFieldsList {
 		vv := v.Field(fi.Index)
+		if _, err := blobKnownKeys(vv.Type()); err != nil { // a malformed dsorm tag
+			return nil, err
+		}
 		carry := blobCarry[fi.Name]
 		// A nil pointer clears the field, carried keys and all. A zero struct
 		// value is still written when it has keys to carry.
