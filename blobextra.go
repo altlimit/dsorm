@@ -4,15 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"reflect"
-	"sort"
 	"strings"
 	"sync"
 	"unicode"
-
-	"github.com/altlimit/dsorm/internal/encryption"
 )
 
 // Unknown keys in marshaled struct fields
@@ -20,9 +16,12 @@ import (
 // A model:"x,marshal" (or encrypt) field is stored as one JSON property. When
 // the field's type is a struct, another version of the model may store object
 // keys this version's struct doesn't declare. json.Unmarshal ignores them, so
-// without help a save would delete them. On save, the top-level keys of the
-// JSON the entity was loaded with that this version doesn't declare are written
-// back next to the struct's own keys.
+// without help a save would delete them. Loading keeps the top-level members of
+// the stored object whose keys this version doesn't declare, as raw bytes on
+// Base; a save writes them back after the struct's own keys.
+//
+// The cost is a scan of the blob's top-level keys after json.Unmarshal, which
+// allocates nothing when every key is declared; a save then only appends bytes.
 //
 // Only a struct (or pointer to struct) with the default JSON encoding takes
 // part. A map keeps every key already; the elements of a slice can't be matched
@@ -33,25 +32,44 @@ var (
 	jsonMarshalerType   = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
 	jsonUnmarshalerType = reflect.TypeOf((*json.Unmarshaler)(nil)).Elem()
 
-	// blobKeysCache: reflect.Type → map[string]bool of lower-cased JSON keys,
-	// or a nil map when the type doesn't take part.
+	// blobKeysCache: reflect.Type → *blobKeys, nil when the type doesn't take
+	// part.
 	blobKeysCache sync.Map
 )
 
-// blobKnownKeys returns the lower-cased JSON object keys struct type t
-// declares, or nil when t's values aren't merged (see above). encoding/json
-// matches keys case-insensitively, so a stored key differing only in case is
-// one the struct decodes, not an unknown one.
-func blobKnownKeys(t reflect.Type) map[string]bool {
+// blobKeys are the JSON object keys a struct type declares.
+type blobKeys struct {
+	exact map[string]bool // the keys as encoding/json writes them
+	names []string        // the same keys, for the case-insensitive fallback
+}
+
+// has reports whether encoding/json decodes the object key k (unquoted) into
+// one of the struct's fields: an exact match, or else a case-insensitive one,
+// which is how encoding/json matches keys. The exact lookup does not allocate.
+func (bk *blobKeys) has(k []byte) bool {
+	if bk.exact[string(k)] {
+		return true
+	}
+	for _, n := range bk.names {
+		if bytes.EqualFold([]byte(n), k) {
+			return true
+		}
+	}
+	return false
+}
+
+// blobKnownKeys returns the JSON object keys struct type t (or *t) declares,
+// or nil when t's blobs don't take part (see above).
+func blobKnownKeys(t reflect.Type) *blobKeys {
 	if t.Kind() == reflect.Ptr {
 		t = t.Elem()
 	}
 	if v, ok := blobKeysCache.Load(t); ok {
-		return v.(map[string]bool)
+		return v.(*blobKeys)
 	}
-	var keys map[string]bool
+	var keys *blobKeys
 	if t.Kind() == reflect.Struct && !hasCustomJSON(t) {
-		keys = map[string]bool{}
+		keys = &blobKeys{exact: map[string]bool{}}
 		collectJSONKeys(t, keys, map[reflect.Type]bool{})
 	}
 	blobKeysCache.Store(t, keys)
@@ -65,8 +83,11 @@ func hasCustomJSON(t reflect.Type) bool {
 }
 
 // collectJSONKeys adds the object keys encoding/json uses for struct type t,
-// following embedded structs whose fields it promotes.
-func collectJSONKeys(t reflect.Type, keys map[string]bool, seen map[reflect.Type]bool) {
+// following embedded structs whose fields it promotes. Where encoding/json
+// would hide a name (two fields with one name at the same depth), the name is
+// still added: a name added in excess only means a key is not carried over,
+// never that it is written twice.
+func collectJSONKeys(t reflect.Type, keys *blobKeys, seen map[reflect.Type]bool) {
 	if seen[t] {
 		return
 	}
@@ -99,78 +120,139 @@ func collectJSONKeys(t reflect.Type, keys map[string]bool, seen map[reflect.Type
 		if name == "" {
 			name = f.Name
 		}
-		keys[strings.ToLower(name)] = true
+		if !keys.exact[name] {
+			keys.exact[name] = true
+			keys.names = append(keys.names, name)
+		}
 	}
 }
 
-// unknownBlobKeys returns the members of the stored JSON object for marshaled
-// field fi that fi's type doesn't declare, rendered as `"k":v` pairs sorted by
-// key and joined with commas, or nil when there are none. The stored JSON is
-// the value e was loaded with (its initProps), so a model that was never
-// loaded has none.
-func unknownBlobKeys(ctx context.Context, e any, fi *fieldInfo, ft reflect.Type) ([]byte, error) {
-	known := blobKnownKeys(ft)
-	if known == nil {
-		return nil, nil
+// unknownBlobMembers returns the members of the stored JSON object raw whose
+// keys known doesn't declare, as `"k":v` pairs in stored order joined with
+// commas (ready for appendBlobKeys), or nil when there are none or raw is not
+// an object. raw must be valid JSON: call it after json.Unmarshal accepted raw.
+//
+// It walks only the top level, skipping over values without decoding them, so
+// a blob whose keys are all declared costs one pass and no allocation.
+func unknownBlobMembers(raw []byte, known *blobKeys) []byte {
+	i := skipJSONSpace(raw, 0)
+	if i >= len(raw) || raw[i] != '{' {
+		return nil
 	}
-	m, ok := e.(modeler)
-	if !ok {
-		return nil, nil
+	i++
+	var carry []byte
+	for {
+		i = skipJSONSpace(raw, i)
+		if i >= len(raw) || raw[i] == '}' {
+			return carry
+		}
+		if raw[i] == ',' {
+			i = skipJSONSpace(raw, i+1)
+		}
+		start := i
+		keyEnd := skipJSONString(raw, i) // just past the closing quote
+		key := raw[i+1 : keyEnd-1]
+		i = skipJSONSpace(raw, keyEnd)
+		i = skipJSONSpace(raw, i+1) // past ':'
+		end := skipJSONValue(raw, i)
+		if !known.has(unquoteJSONKey(key)) {
+			if carry != nil {
+				carry = append(carry, ',')
+			}
+			carry = append(carry, raw[start:keyEnd]...)
+			carry = append(carry, ':')
+			carry = append(carry, raw[i:end]...)
+		}
+		i = end
 	}
-	var stored string
-	found := false
-	for _, p := range m.getInitProps() {
-		if p.Name == fi.Name {
-			stored, found = p.Value.(string)
-			break
+}
+
+// unquoteJSONKey returns a key's text with escapes resolved. A key without a
+// backslash (every key encoding/json writes for a Go field name) is returned
+// as is, without allocating.
+func unquoteJSONKey(key []byte) []byte {
+	if bytes.IndexByte(key, '\\') < 0 {
+		return key
+	}
+	var s string
+	if err := json.Unmarshal(append(append([]byte{'"'}, key...), '"'), &s); err != nil {
+		return key
+	}
+	return []byte(s)
+}
+
+func skipJSONSpace(raw []byte, i int) int {
+	for i < len(raw) {
+		switch raw[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
 		}
 	}
-	if !found || stored == "" {
-		return nil, nil
-	}
-	if fi.Encrypt {
-		secret := encryptionSecret(ctx)
-		if len(secret) == 0 {
-			return nil, fmt.Errorf("dsorm: carrying unknown keys of %q: encryption key missing", fi.Name)
-		}
-		var err error
-		if stored, err = encryption.Decrypt(secret, stored); err != nil {
-			return nil, fmt.Errorf("dsorm: carrying unknown keys of %q: %w", fi.Name, err)
-		}
-	}
-	// Cheap exit: anything other than an object (null, an array a type change
-	// left behind) has no keys to carry.
-	if s := strings.TrimSpace(stored); len(s) == 0 || s[0] != '{' {
-		return nil, nil
-	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(stored), &obj); err != nil {
-		return nil, fmt.Errorf("dsorm: carrying unknown keys of %q: %w", fi.Name, err)
-	}
-	var names []string
-	for k := range obj {
-		if !known[strings.ToLower(k)] {
-			names = append(names, k)
+	return i
+}
+
+// skipJSONString returns the index just past the string starting at raw[i],
+// which is its opening quote.
+func skipJSONString(raw []byte, i int) int {
+	for i++; i < len(raw); i++ {
+		switch raw[i] {
+		case '\\':
+			i++
+		case '"':
+			return i + 1
 		}
 	}
-	if len(names) == 0 {
-		return nil, nil
+	return i
+}
+
+// skipJSONValue returns the index just past the value starting at raw[i].
+func skipJSONValue(raw []byte, i int) int {
+	if i >= len(raw) {
+		return i
 	}
-	sort.Strings(names)
-	var buf bytes.Buffer
-	for i, k := range names {
-		if i > 0 {
-			buf.WriteByte(',')
+	switch raw[i] {
+	case '"':
+		return skipJSONString(raw, i)
+	case '{', '[':
+		depth := 0
+		for i < len(raw) {
+			switch raw[i] {
+			case '"':
+				i = skipJSONString(raw, i)
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+			i++
 		}
-		kb, err := json.Marshal(k)
-		if err != nil {
-			return nil, err
+		return i
+	default: // number, true, false, null
+		for i < len(raw) {
+			switch raw[i] {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				return i
+			}
+			i++
 		}
-		buf.Write(kb)
-		buf.WriteByte(':')
-		buf.Write(obj[k])
+		return i
 	}
-	return buf.Bytes(), nil
+}
+
+// setBlobCarry stores, per marshal property name, the unknown top-level
+// members loadModel found in that property's blob, rendered for appendBlobKeys.
+func (b *Base) setBlobCarry(carry map[string][]byte) {
+	b.blobCarry = carry
+}
+
+func (b *Base) getBlobCarry() map[string][]byte {
+	return b.blobCarry
 }
 
 // appendBlobKeys adds the `"k":v` pairs in carry to the JSON object marshaled.

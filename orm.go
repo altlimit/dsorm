@@ -44,6 +44,8 @@ type (
 		getInitProps() []datastore.Property
 		setExtraProps([]datastore.Property)
 		getExtraProps() []datastore.Property
+		setBlobCarry(map[string][]byte)
+		getBlobCarry() map[string][]byte
 	}
 
 	// OnLoad is an optional interface that a model can implement to run
@@ -107,8 +109,12 @@ type (
 
 		initProps []datastore.Property `datastore:"-"`
 		extra     []datastore.Property `datastore:"-"`
-		entity    any                  `datastore:"-"`
-		ctx       context.Context      `datastore:"-"`
+		// blobCarry holds, per marshal/encrypt property, the top-level keys of
+		// its stored JSON object that the field's struct type doesn't declare,
+		// rendered as `"k":v` pairs (see blobextra.go).
+		blobCarry map[string][]byte `datastore:"-"`
+		entity    any               `datastore:"-"`
+		ctx       context.Context   `datastore:"-"`
 	}
 )
 
@@ -309,6 +315,7 @@ func loadModel(ctx context.Context, e any, ps []datastore.Property) error {
 	info := getTypeInfo(t)
 	fields := info.marshalFields
 	var props, extra []datastore.Property
+	var blobCarry map[string][]byte
 
 	for _, p := range ps {
 		if field, ok := fields[p.Name]; ok {
@@ -317,39 +324,32 @@ func loadModel(ctx context.Context, e any, ps []datastore.Property) error {
 			if vt.Kind() == reflect.Ptr {
 				vt = vt.Elem()
 			}
-			i := reflect.New(vt).Interface()
 			val := p.Value
 			// Decrypt if needed
 			if field.Encrypt {
-				// decrypt value first
 				if enc, ok := val.(string); ok {
-					var (
-						err    error
-						secret []byte
-					)
-
-					// Prioritize Context
-					if ctxKey, ok := ctx.Value(encryptionKeyKey).([]byte); ok {
-						secret = ctxKey
-					} else {
-						secretEnv := os.Getenv("DATASTORE_ENCRYPTION_KEY")
-						if secretEnv != "" {
-							secret = []byte(secretEnv)
-						}
-					}
-
+					secret := encryptionSecret(ctx)
 					if len(secret) == 0 {
 						return fmt.Errorf("datastore.loadModel: encryption key missing")
 					}
-
-					val, err = encryption.Decrypt(secret, enc)
-					if err != nil {
+					var err error
+					if val, err = encryption.Decrypt(secret, enc); err != nil {
 						return err
 					}
 				}
 			}
-			if err := json.Unmarshal([]byte(val.(string)), &i); err != nil {
+			raw := []byte(val.(string))
+			i := reflect.New(vt).Interface()
+			if err := json.Unmarshal(raw, &i); err != nil {
 				return err
+			}
+			if known := blobKnownKeys(vt); known != nil {
+				if carry := unknownBlobMembers(raw, known); carry != nil {
+					if blobCarry == nil {
+						blobCarry = make(map[string][]byte)
+					}
+					blobCarry[p.Name] = carry
+				}
 			}
 			nv := reflect.ValueOf(i)
 			if !nv.IsValid() {
@@ -375,6 +375,7 @@ func loadModel(ctx context.Context, e any, ps []datastore.Property) error {
 	}
 	if m, ok := e.(modeler); ok {
 		m.setExtraProps(extra)
+		m.setBlobCarry(blobCarry)
 	}
 
 	return datastore.LoadStruct(e, props)
@@ -443,12 +444,13 @@ func snapshotProps(ctx context.Context, e any) ([]datastore.Property, error) {
 
 	// Append marshaled/encrypted properties, with the keys of the loaded JSON
 	// object this version of the struct doesn't declare (see blobextra.go).
+	var blobCarry map[string][]byte
+	if m, ok := e.(modeler); ok {
+		blobCarry = m.getBlobCarry()
+	}
 	for _, fi := range info.marshalFieldsList {
 		vv := v.Field(fi.Index)
-		carry, err := unknownBlobKeys(ctx, e, fi, vv.Type())
-		if err != nil {
-			return nil, err
-		}
+		carry := blobCarry[fi.Name]
 		// A nil pointer clears the field, carried keys and all. A zero struct
 		// value is still written when it has keys to carry.
 		if vv.IsZero() && (len(carry) == 0 || vv.Kind() == reflect.Ptr) {
