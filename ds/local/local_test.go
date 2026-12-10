@@ -558,3 +558,50 @@ func TestSaveHookCanReadStore(t *testing.T) {
 	}
 	s.Close()
 }
+
+// GetMulti takes the destination slice forms Cloud Datastore does, in and out
+// of a transaction: []T, []*T and []interface{} of pointers. A nil
+// []interface{} element is an invalid entity type, not a panic.
+func TestGetMultiDestinationForms(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	type rec struct{ N int64 }
+	k1 := datastore.NameKey("Rec", "a", nil)
+	k2 := datastore.NameKey("Rec", "b", nil)
+	if _, err := s.PutMulti(ctx, []*datastore.Key{k1, k2}, []*rec{{N: 1}, {N: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	keys := []*datastore.Key{k1, k2}
+
+	check := func(t *testing.T, get func(keys []*datastore.Key, dst interface{}) error) {
+		t.Helper()
+		vals := make([]rec, 2)
+		if err := get(keys, vals); err != nil || vals[0].N != 1 || vals[1].N != 2 {
+			t.Errorf("[]T: %v, %v", vals, err)
+		}
+		ptrs := []*rec{{}, {}}
+		if err := get(keys, ptrs); err != nil || ptrs[0].N != 1 || ptrs[1].N != 2 {
+			t.Errorf("[]*T: %v %v, %v", ptrs[0], ptrs[1], err)
+		}
+		a, b := &rec{}, &rec{}
+		if err := get(keys, []interface{}{a, b}); err != nil || a.N != 1 || b.N != 2 {
+			t.Errorf("[]interface{}: %v %v, %v", a, b, err)
+		}
+		err := get(keys, []interface{}{nil, &rec{}})
+		me, ok := err.(datastore.MultiError)
+		if !ok || me[0] != datastore.ErrInvalidEntityType || me[1] != nil {
+			t.Errorf("nil []interface{} element: err = %v, want MultiError{ErrInvalidEntityType, nil}", err)
+		}
+	}
+	t.Run("Store", func(t *testing.T) {
+		check(t, func(keys []*datastore.Key, dst interface{}) error { return s.GetMulti(ctx, keys, dst) })
+	})
+	t.Run("Transaction", func(t *testing.T) {
+		tx, err := s.NewTransaction(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		check(t, tx.GetMulti)
+	})
+}

@@ -995,7 +995,7 @@ func (c *Store) GetMulti(ctx context.Context, keys []*datastore.Key, dst interfa
 			} else {
 				for keyStr, pl := range propsMap {
 					for _, origIdx := range idToIdxs[keyStr] {
-						if err := loadPropertyList(pl, v.Index(origIdx).Addr()); err != nil {
+						if err := loadPropertyList(pl, elemDst(v, origIdx)); err != nil {
 							me[origIdx] = err
 							hasErr = true
 						}
@@ -1005,7 +1005,7 @@ func (c *Store) GetMulti(ctx context.Context, keys []*datastore.Key, dst interfa
 				for _, keyStr := range foundKeys {
 					if _, hasPl := propsMap[keyStr]; !hasPl {
 						for _, origIdx := range idToIdxs[keyStr] {
-							if err := loadPropertyList(nil, v.Index(origIdx).Addr()); err != nil {
+							if err := loadPropertyList(nil, elemDst(v, origIdx)); err != nil {
 								me[origIdx] = err
 								hasErr = true
 							}
@@ -1305,7 +1305,23 @@ func (c *Store) DeleteMulti(ctx context.Context, keys []*datastore.Key) error {
 }
 
 // loadPropertyList loads a PropertyList into a destination value.
+// elemDst returns where GetMulti loads element i of the destination slice v,
+// accepting the slice forms Cloud Datastore does: []T and []*T (load into the
+// element itself) and []interface{} of struct pointers (load into the pointer
+// the interface holds; its address would be an *interface{}). ds.Client.Get
+// passes []interface{}{dst} when no cache is configured.
+func elemDst(v reflect.Value, i int) reflect.Value {
+	e := v.Index(i)
+	if e.Kind() == reflect.Interface {
+		return e.Elem()
+	}
+	return e.Addr()
+}
+
 func loadPropertyList(pl datastore.PropertyList, dst reflect.Value) error {
+	if !dst.IsValid() { // a nil []interface{} element
+		return datastore.ErrInvalidEntityType
+	}
 	// When dst comes from a slice of pointers (e.g. []*CustomRecord),
 	// Addr() produces **T. Dereference to get *T for interface checks.
 	if dst.Kind() == reflect.Ptr && dst.Elem().Kind() == reflect.Ptr {
@@ -1672,7 +1688,13 @@ func (c *localTxStore) GetMulti(keys []*datastore.Key, dst interface{}) error {
 			continue
 		}
 
-		if err := c.Store.Get(c.ctx, k, v.Index(i).Interface()); err != nil {
+		d := elemDst(v, i)
+		if !d.IsValid() { // a nil []interface{} element
+			me[i] = datastore.ErrInvalidEntityType
+			hasErr = true
+			continue
+		}
+		if err := c.Store.Get(c.ctx, k, d.Interface()); err != nil {
 			me[i] = err
 			hasErr = true
 		}
