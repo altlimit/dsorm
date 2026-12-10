@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/altlimit/dsorm/internal/encryption"
 )
@@ -77,6 +78,11 @@ func collectJSONKeys(t reflect.Type, keys map[string]bool, seen map[reflect.Type
 			continue
 		}
 		name, _, _ := strings.Cut(tag, ",")
+		if !isValidJSONTag(name) {
+			// encoding/json ignores an invalid tag name and uses the Go
+			// field name, so that is the key the struct declares.
+			name = ""
+		}
 		if f.Anonymous && name == "" {
 			ft := f.Type
 			if ft.Kind() == reflect.Ptr {
@@ -193,4 +199,21 @@ func encryptionSecret(ctx context.Context) []byte {
 		return []byte(s)
 	}
 	return nil
+}
+
+// isValidJSONTag mirrors encoding/json's check of a tag name: it falls back to
+// the Go field name for a name that fails it.
+func isValidJSONTag(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		switch {
+		case strings.ContainsRune("!#$%&()*+-./:;<=>?@[]^_{|}~ ", c):
+			// Punctuation encoding/json allows in a tag name.
+		case !unicode.IsLetter(c) && !unicode.IsDigit(c):
+			return false
+		}
+	}
+	return true
 }
