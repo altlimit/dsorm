@@ -124,6 +124,7 @@ func (u *User) OnLoad(ctx context.Context) error {
 - Extra values are stored as given: they don't go through model types, hooks, or `marshal`/`encrypt`. Keep sensitive data in an `encrypt` field.
 - Only *unknown* names are tolerated. A property whose field changed type (e.g. `int64` → `string`) still fails the load with a type-mismatch error, and so does an unknown sub-field inside a nested (non-flattened) struct.
 - A stored property named like a `model:"parent"`/`"id"`/`"ns"` field that the model does not store is ignored on load and not written back.
+- **Marshaled struct fields** (`model:"x,marshal"` / `encrypt` on a struct or pointer to struct): JSON object keys the struct doesn't declare are written back on the next Put too, after the struct's own keys. A key differing only in case from a declared one is the struct's own (encoding/json matches case-insensitively). Setting a pointer field to `nil` clears it, carried keys included. Not carried: keys nested below the top level, the elements of a slice, and types with their own `MarshalJSON`/`UnmarshalJSON`. A map keeps every key anyway. A stored JSON `null` loads as the field's zero value.
 
 ## Client Initialization
 

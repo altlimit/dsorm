@@ -352,6 +352,11 @@ func loadModel(ctx context.Context, e any, ps []datastore.Property) error {
 				return err
 			}
 			nv := reflect.ValueOf(i)
+			if !nv.IsValid() {
+				// A stored JSON null: the field's zero value.
+				vv.Set(reflect.Zero(vv.Type()))
+				continue
+			}
 			if nv.Kind() == reflect.Ptr && vv.Kind() != reflect.Ptr {
 				nv = nv.Elem()
 			}
@@ -436,13 +441,20 @@ func snapshotProps(ctx context.Context, e any) ([]datastore.Property, error) {
 		props = filtered
 	}
 
-	// Append marshaled/encrypted properties
+	// Append marshaled/encrypted properties, with the keys of the loaded JSON
+	// object this version of the struct doesn't declare (see blobextra.go).
 	for _, fi := range info.marshalFieldsList {
 		vv := v.Field(fi.Index)
-		if vv.IsZero() {
+		carry, err := unknownBlobKeys(ctx, e, fi, vv.Type())
+		if err != nil {
+			return nil, err
+		}
+		// A nil pointer clears the field, carried keys and all. A zero struct
+		// value is still written when it has keys to carry.
+		if vv.IsZero() && (len(carry) == 0 || vv.Kind() == reflect.Ptr) {
 			continue
 		}
-		props, err = appendMarshaledProp(ctx, props, fi.Name, vv, fi.Encrypt)
+		props, err = appendMarshaledProp(ctx, props, fi.Name, vv, fi.Encrypt, carry)
 		if err != nil {
 			return nil, err
 		}
@@ -481,11 +493,12 @@ func markPersisted(ctx context.Context, val any) error {
 	return nil
 }
 
-func appendMarshaledProp(ctx context.Context, props []datastore.Property, tag string, vv reflect.Value, shouldEncrypt bool) ([]datastore.Property, error) {
+func appendMarshaledProp(ctx context.Context, props []datastore.Property, tag string, vv reflect.Value, shouldEncrypt bool, carry []byte) ([]datastore.Property, error) {
 	b, err := json.Marshal(vv.Interface())
 	if err != nil {
 		return nil, err
 	}
+	b = appendBlobKeys(b, carry)
 	prop := datastore.Property{
 		Name:    tag,
 		NoIndex: true,
@@ -493,21 +506,7 @@ func appendMarshaledProp(ctx context.Context, props []datastore.Property, tag st
 	val := string(b)
 
 	if shouldEncrypt {
-		var (
-			err    error
-			secret []byte
-		)
-
-		// Prioritize Context
-		if ctxKey, ok := ctx.Value(encryptionKeyKey).([]byte); ok {
-			secret = ctxKey
-		} else {
-			secretEnv := os.Getenv("DATASTORE_ENCRYPTION_KEY")
-			if secretEnv != "" {
-				secret = []byte(secretEnv)
-			}
-		}
-
+		secret := encryptionSecret(ctx)
 		if len(secret) == 0 {
 			return nil, fmt.Errorf("datastore.saveModel: encryption key missing")
 		}
